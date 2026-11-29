@@ -154,6 +154,7 @@ function buildStates(ctx) {
     if (!w.noSunEntity) st[ENV.SUN_ENTITY] = sunState();
     // Le sensor publié par le flow, tel que HA le conserve
     if (ctx.haSensor) st['sensor.cumulus_automation'] = ctx.haSensor;
+    Object.assign(st, ctx.haExtra || {});
     ctx.states = st;
 }
 
@@ -595,9 +596,13 @@ scenario('28. Contexte du flow perdu (onglet supprimé) : valeurs apprises repri
     runUntil(ctx, at(3, '00:00'));
     const before = last.sensor.attributes;
     check('rendement appris avant la perte', before.efficiency_source === 'appris', before.efficiency_learned);
-    // Ré-import : contexte vide, HA garde le dernier sensor publié
+    // Ré-import : contexte vide, HA garde le dernier sensor publié, plus un
+    // doublon figé d'une version antérieure (sensor.cumulus_automation_2)
     const ctx2 = makeWorld({ temp: ctx.w.temp, base: 420, decay: 0.4, effTrue: 0.6, eff: 0.9 });
     ctx2.haSensor = ctx.haSensor;
+    ctx2.haExtra = { 'sensor.cumulus_automation_2': { state: 'Cible atteinte', attributes: {
+        last_update: new RealDate(NOW - 10 * 86400000).toISOString(), days_since_high_temp: 0.5,
+        efficiency_learned: 0.95, efficiency_samples: 40, decay_c_per_h: 1.5, solcast_bias_long: 1.4 } } };
     run(ctx2, 1);
     const a = last.sensor.attributes;
     check('rendement repris, sans repasser par le réglage', a.efficiency_source === 'appris'
@@ -611,6 +616,8 @@ scenario('28. Contexte du flow perdu (onglet supprimé) : valeurs apprises repri
     check('jours sans 60 °C repris (pas remis à zéro)',
         Math.abs(a.days_since_high_temp - before.days_since_high_temp) <= 0.2,
         a.days_since_high_temp + ' / ' + before.days_since_high_temp);
+    check('doublon figé ignoré (publication la plus récente retenue)', a.efficiency_learned < 0.9
+        && a.decay_c_per_h < 1, a.efficiency_learned + ' / ' + a.decay_c_per_h);
     check('reprise signalée dans le journal', ctx2.warnings.some(m => /reprises du sensor/.test(m)));
     // Sans sensor HA : départ des défauts, pas de cycle « dû » fantôme
     NOW = at(3, '00:00');

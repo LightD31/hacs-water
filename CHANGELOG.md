@@ -18,8 +18,9 @@ Corrections tirées de l'historique HA du 22 au 29 novembre 2026.
 - **Valeurs apprises reprises du sensor HA** quand le contexte du flow est
   vide (onglet supprimé à la mise à jour, autre stockage de contexte) :
   profil de fond, biais long terme, refroidissement, rendement et nombre de
-  sessions. Le 26 novembre, le rendement était reparti du réglage (0,69 au lieu
-  de 0,47 appris) et le compteur de sessions de 26 à 0.
+  sessions. Entre le 16 et le 22 novembre, le compteur de sessions est reparti
+  de 26 à 0 et le rendement du réglage (0,69). En cas de doublon
+  (`sensor.cumulus_automation_2`), la publication la plus récente est retenue.
 - **Date du dernier 60 °C reprise** de la même façon : repartir de
   « maintenant » reportait l'anti-légionelle jusqu'à dix jours de plus.
 - Simulation : scénarios 27 (biais à 60 % sur 4 jours) et 28 (contexte perdu),
@@ -27,10 +28,10 @@ Corrections tirées de l'historique HA du 22 au 29 novembre 2026.
 
 ### Carte cumulus
 
-- **État « Flow muet »** quand `sensor.cumulus_automation` n'a pas été publié
-  depuis plus de 10 min. Du 16 au 26 novembre, le sensor est resté figé alors
-  que le flow pilotait toujours l'interrupteur : la carte affichait « Cible
-  atteinte » pendant des chauffes.
+- **État « Flow muet »** quand le sensor affiché n'a pas été publié depuis plus
+  de 10 min. Du 16 au 26 novembre, après un ré-import, Node-RED publiait dans un
+  doublon (`sensor.cumulus_automation_2`) : la carte, restée sur l'entité
+  d'origine, affichait « Cible atteinte » pendant des chauffes.
 
 ## [v2.1.0] - 2026-11-16
 

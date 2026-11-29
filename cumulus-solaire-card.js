@@ -460,8 +460,9 @@ class CumulusSolaireCard extends HTMLElement {
 
     const a = so.attributes || {};
     // Le flow publie chaque minute. Sensor figé : ce qui suit date de sa
-    // dernière publication (16 au 26 novembre 2026 : dix jours d'affichage
-    // figé, le flow pilotant toujours l'interrupteur).
+    // dernière publication. 16 au 26 novembre 2026 : après un ré-import,
+    // Node-RED publiait dans un doublon (sensor.cumulus_automation_2), la carte
+    // est restée dix jours sur « Cible atteinte » pendant des chauffes.
     const silentSince = this._silentSince(a);
     const modeKey = silentSince ? 'flow-silent' : this._mode(a);
     const m = MODES[modeKey];
@@ -481,7 +482,7 @@ class CumulusSolaireCard extends HTMLElement {
     if (silentSince) {
       const d = new Date(silentSince);
       const when = d.toLocaleString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
-      reason = `Aucune publication du flow depuis ${when} : vérifier Node-RED (nœud sensor, serveur HA). Affichage figé.`;
+      reason = `Aucune publication du flow depuis ${when} : flow arrêté, ou sensor publié sous un autre nom (doublon « _2 » après un ré-import). Affichage figé.`;
     } else if (a.degraded_sonde === true && a.sonde_down_hours > 0) {
       reason += `${reason ? ' · ' : ''}sonde HS depuis ${a.sonde_down_hours} h`;
     }
