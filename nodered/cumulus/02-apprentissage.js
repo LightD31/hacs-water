@@ -14,6 +14,35 @@ function setF(k, v) { try { flow.set(k, v, STORE); } catch (e) { flow.set(k, v);
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const now = msg.now;
+const isNum = (v) => typeof v === 'number' && isFinite(v);
+
+// --- Reprise des valeurs apprises depuis le sensor HA ---
+// Le contexte du flow se perd à la suppression de l'onglet (mise à jour),
+// au changement de stockage de contexte ou à la réinstallation de Node-RED :
+// tout repartait des défauts (rendement du réglage pendant trois sessions,
+// biais à 1, profil à 250 W). Le dernier sensor publié, que HA conserve, porte
+// ces valeurs : elles servent de départ quand le contexte est vide.
+const prev = msg.prevSensorAttrs || {};
+const seeded = [];
+if (getF('baseProfile') == null && Array.isArray(prev.base_profile)
+    && prev.base_profile.length === 24 && prev.base_profile.every(v => isNum(v) && v >= 0 && v <= 5000)) {
+    setF('baseProfile', prev.base_profile.slice());
+    seeded.push('base_profile');
+}
+if (getF('solcastBiasLong') == null && isNum(prev.solcast_bias_long)) {
+    setF('solcastBiasLong', clamp(prev.solcast_bias_long, 0.3, 1.5));
+    seeded.push('solcast_bias_long');
+}
+if (getF('decayRate') == null && isNum(prev.decay_c_per_h)) {
+    setF('decayRate', clamp(prev.decay_c_per_h, 0.02, 4));
+    seeded.push('decay_c_per_h');
+}
+if (getF('effLearned') == null && isNum(prev.efficiency_learned)) {
+    setF('effLearned', clamp(prev.efficiency_learned, 0.3, 1));
+    setF('effSamples', isNum(prev.efficiency_samples) ? Math.max(0, Math.round(prev.efficiency_samples)) : 0);
+    seeded.push('efficiency_learned');
+}
+if (seeded.length) node.warn('Valeurs apprises reprises du sensor HA : ' + seeded.join(', '));
 const MIN_DRAW_W = 100;               // en dessous : résistance non alimentée
 const STARTUP_GRACE_MS = 60 * 1000;   // compteur pas encore rafraîchi après turn_on
 const SMOOTH_TAU_MS = 3 * 60 * 1000;  // constante de temps du surplus lissé
@@ -69,21 +98,27 @@ msg.surplusAvgClim = Math.round(avgClim);
 // pilotage. Une case par heure, chacune ne bouge que pendant son heure : en
 // quelques jours le profil reflète la vie de la maison (repas, télétravail…).
 const DEFAULT_BASE_W = 250;
+// Stocké sans arrondi : arrondie au watt à chaque minute, une case restait
+// figée tant que l'écart à la mesure ne dépassait pas ≈ 30 W.
 let profile = getF('baseProfile');
 if (!Array.isArray(profile) || profile.length !== 24) profile = new Array(24).fill(DEFAULT_BASE_W);
 const hour = new Date(now).getHours();
 const baseSample = clamp(msg.house - draw - msg.climTotal, 0, 5000);
 if (dtMs > 0) {
-    profile[hour] = Math.round(ema(profile[hour], baseSample, 3600 * 1000));
+    profile[hour] = ema(profile[hour], baseSample, 3600 * 1000);
     setF('baseProfile', profile);
 }
-msg.baseProfile = profile;
+msg.baseProfile = profile.map(v => Math.round(v));
 msg.baseNow = Math.round(baseSample);
 
 // --- Biais Solcast ---
 // Rapport production mesurée / prévue sur le créneau courant, en journée.
 // Jour courant : réactif (45 min), repart chaque matin du biais long terme.
 // Long terme : lent (≈ 3 jours de soleil), appliqué aux créneaux de demain.
+// Les deux sont stockés SANS arrondi : arrondi à 0,001 à chaque minute, le
+// biais long terme (pas de ≈ 0,0007 × écart par minute) ne bougeait jamais.
+// Novembre 2026 : 1,000 publié chaque jour, production réelle entre 0,33 et
+// 0,93 fois la prévision du jour.
 const slotNow = (msg.forecastSlots || []).find(s => now >= s.t && now < s.t + 1800000);
 const dayKey = new Date(now).toDateString();
 let biasLong = getF('solcastBiasLong');
@@ -98,10 +133,12 @@ if (slotNow && slotNow.pv >= 150 && !msg.solcastStale && dtMs > 0) {
     biasToday = ema(biasToday, ratio, 45 * 60000);
     biasLong = ema(biasLong, ratio, 3 * 8 * 3600 * 1000);
 }
-msg.biasToday = Math.round(clamp(biasToday == null ? 1 : biasToday, 0.2, 2) * 1000) / 1000;
-msg.biasLong = Math.round(clamp(biasLong, 0.3, 1.5) * 1000) / 1000;
-setF('solcastBiasToday', msg.biasToday);
-setF('solcastBiasLong', msg.biasLong);
+biasToday = clamp(biasToday == null ? biasLong : biasToday, 0.2, 2);
+biasLong = clamp(biasLong, 0.3, 1.5);
+setF('solcastBiasToday', biasToday);
+setF('solcastBiasLong', biasLong);
+msg.biasToday = Math.round(biasToday * 1000) / 1000;
+msg.biasLong = Math.round(biasLong * 1000) / 1000;
 msg.forecastNowW = slotNow ? Math.round(slotNow.pv) : null;
 
 // --- Refroidissement du ballon (pertes + puisages), °C/h ---

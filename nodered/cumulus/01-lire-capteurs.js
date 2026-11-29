@@ -149,4 +149,17 @@ msg.sunAvailable = (sunE?.state === 'above_horizon' || sunE?.state === 'below_ho
     && msg.nextSetting !== null && msg.nextRising !== null;
 msg.sunUp = msg.sunAvailable ? sunE.state === 'above_horizon' : null;
 
+// --- Dernier sensor publié par ce flow ---
+// HA le conserve d'un déploiement à l'autre : les valeurs apprises et la date
+// du dernier 60 °C en sont reprises si le contexte du flow a été perdu.
+// Un ré-import peut faire créer par Node-RED un doublon (sensor.cumulus_automation_2,
+// 16 au 26 novembre 2026) : on retient la publication la plus récente.
+let prevSensor = null, prevAt = -Infinity;
+for (const id of Object.keys(g)) {
+    if (id.indexOf('sensor.cumulus_automation') !== 0) continue;
+    const at = g[id]?.attributes?.last_update ? new Date(g[id].attributes.last_update).getTime() : NaN;
+    if (!isNaN(at) && at > prevAt) { prevAt = at; prevSensor = g[id].attributes; }
+}
+msg.prevSensorAttrs = prevSensor;
+
 return msg;

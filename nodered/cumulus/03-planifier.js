@@ -51,7 +51,18 @@ const setMin = msg.sunAvailable ? clockMin(msg.nextSetting) : FALLBACK_SUNSET_H 
 
 // --- Anti-légionelle : échéance plutôt que forçage aveugle ---
 let lastHigh = getF('lastHighTempAt');
-if (!lastHigh) { lastHigh = now; setF('lastHighTempAt', now); }   // pas de « dû » fantôme au déploiement
+if (!lastHigh) {
+    // Contexte perdu (onglet supprimé, mise à jour) : le dernier sensor publié
+    // dit depuis combien de jours l'eau n'a pas vu 60 °C. Repartir de
+    // « maintenant » reportait le cycle jusqu'à dix jours de plus.
+    // Pas de sensor exploitable : maintenant (pas de « dû » fantôme au déploiement).
+    const pa = msg.prevSensorAttrs || {};
+    const pu = pa.last_update ? new Date(pa.last_update).getTime() : NaN;
+    const pd = parseFloat(pa.days_since_high_temp);
+    const restored = !isNaN(pu) && !isNaN(pd) && pd >= 0 ? pu - pd * 24 * H : NaN;
+    lastHigh = !isNaN(restored) && restored <= now ? restored : now;
+    setF('lastHighTempAt', lastHigh);
+}
 if (msg.tempAvailable && msg.temp >= LEGIO_TEMP_REACHED) {
     lastHigh = now;
     setF('lastHighTempAt', now);
