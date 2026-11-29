@@ -152,6 +152,8 @@ function buildStates(ctx) {
             recoverable_w: w.climRecoverable, clim_power_total_w: w.climDraw } },
     };
     if (!w.noSunEntity) st[ENV.SUN_ENTITY] = sunState();
+    // Le sensor publié par le flow, tel que HA le conserve
+    if (ctx.haSensor) st['sensor.cumulus_automation'] = ctx.haSensor;
     ctx.states = st;
 }
 
@@ -190,6 +192,7 @@ function tick(ctx) {
     }
     const s = F['Build sensor payload']({ ...summary }, ctx);
     summary.sensor = s.payload;
+    ctx.haSensor = JSON.parse(JSON.stringify(s.payload));
     const al = F['Alertes ?']({ ...summary }, ctx);
     if (al) for (const x of al[0]) ctx.notifications.push(x.payload.notification_id);
     last = summary;
@@ -563,6 +566,57 @@ scenario('26. Minimum puis anti-légionelle, sans soleil : passage de relais san
     check('60 °C atteints', ctx.stats.maxTemp >= 60, ctx.stats.maxTemp.toFixed(1));
     check('un seul démarrage', ons.length === 1, log);
     check('aucune chauffe la nuit', night === 0, night + ' min');
+});
+
+scenario('27. Biais Solcast long terme : production à 60 % de la prévision pendant 4 jours', () => {
+    // Novembre 2026 : solcast_bias_long publié à 1,000 tous les jours alors que
+    // la production réelle variait de 0,33 à 0,93 fois la prévision. Arrondi
+    // à 0,001 à chaque minute, le biais long terme ne pouvait pas bouger.
+    NOW = at(0, '00:00');
+    const ctx = makeWorld({ solarFactor: 0.6, temp: 56, decay: 0.1, peakToday: 1600, peakTomorrow: 1600 });
+    runUntil(ctx, at(4, '00:00'));
+    const a = last.sensor.attributes;
+    check('biais long terme appris (< 0,8)', a.solcast_bias_long < 0.8, a.solcast_bias_long);
+    check('biais long terme pas en dessous de la réalité', a.solcast_bias_long > 0.5, a.solcast_bias_long);
+    // Profil de fond : 250 W de départ, 180 W réels (écart sous les 30 W
+    // de la zone morte qu'imposait l'arrondi au watt)
+    NOW = at(0, '00:00');
+    const ctx2 = makeWorld({ temp: 56, decay: 0.1, base: 230 });
+    runUntil(ctx2, at(2, '00:00'));
+    const p = last.sensor.attributes.base_profile;
+    check('profil de fond converge sous 30 W d\'écart (≈ 230 W)', Math.abs(p[3] - 230) < 8, p[3]);
+});
+
+scenario('28. Contexte du flow perdu (onglet supprimé) : valeurs apprises reprises du sensor HA', () => {
+    NOW = at(0, '00:00');
+    const lastHigh = at(0, '00:00') - 5 * 86400000;
+    const ctx = makeWorld({ temp: 47, base: 420, decay: 0.4, effTrue: 0.6, eff: 0.9, solarFactor: 0.6,
+        context: { lastHighTempAt: lastHigh } });
+    runUntil(ctx, at(3, '00:00'));
+    const before = last.sensor.attributes;
+    check('rendement appris avant la perte', before.efficiency_source === 'appris', before.efficiency_learned);
+    // Ré-import : contexte vide, HA garde le dernier sensor publié
+    const ctx2 = makeWorld({ temp: ctx.w.temp, base: 420, decay: 0.4, effTrue: 0.6, eff: 0.9 });
+    ctx2.haSensor = ctx.haSensor;
+    run(ctx2, 1);
+    const a = last.sensor.attributes;
+    check('rendement repris, sans repasser par le réglage', a.efficiency_source === 'appris'
+        && Math.abs(a.efficiency_learned - before.efficiency_learned) < 0.02,
+        a.efficiency_learned + ' / ' + a.efficiency_source);
+    check('nombre de sessions repris', a.efficiency_samples === before.efficiency_samples, a.efficiency_samples);
+    check('refroidissement repris', Math.abs(a.decay_c_per_h - before.decay_c_per_h) < 0.02, a.decay_c_per_h);
+    check('biais long terme repris', Math.abs(a.solcast_bias_long - before.solcast_bias_long) < 0.01,
+        a.solcast_bias_long + ' / ' + before.solcast_bias_long);
+    check('profil de fond repris', Math.abs(a.base_profile[14] - before.base_profile[14]) <= 2, a.base_profile[14]);
+    check('jours sans 60 °C repris (pas remis à zéro)',
+        Math.abs(a.days_since_high_temp - before.days_since_high_temp) <= 0.2,
+        a.days_since_high_temp + ' / ' + before.days_since_high_temp);
+    check('reprise signalée dans le journal', ctx2.warnings.some(m => /reprises du sensor/.test(m)));
+    // Sans sensor HA : départ des défauts, pas de cycle « dû » fantôme
+    NOW = at(3, '00:00');
+    const ctx3 = makeWorld({ temp: 50 });
+    run(ctx3, 1);
+    check('sans sensor : légionelle repart de maintenant', last.daysSinceHighTemp === 0, last.daysSinceHighTemp);
 });
 
 console.log('\n' + pass + ' assertion(s) OK, ' + fail + ' en échec');

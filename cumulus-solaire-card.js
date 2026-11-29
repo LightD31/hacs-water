@@ -26,6 +26,7 @@ console.info(
 );
 
 const MODES = {
+  'flow-silent':         { color: '#e53935', icon: 'mdi:lan-disconnect',            title: 'Flow muet',                 active: false },
   'disabled':            { color: '#9e9e9e', icon: 'mdi:robot-off',                 title: 'Automatisation désactivée', active: false },
   'manual-hold':         { color: '#8e24aa', icon: 'mdi:hand-back-right',           title: 'Pause, commande manuelle', active: false },
   'sensor-error':        { color: '#e53935', icon: 'mdi:thermometer-off',           title: 'Sonde HS, état maintenu',  active: false },
@@ -458,7 +459,11 @@ class CumulusSolaireCard extends HTMLElement {
     }
 
     const a = so.attributes || {};
-    const modeKey = this._mode(a);
+    // Le flow publie chaque minute. Sensor figé : ce qui suit date de sa
+    // dernière publication (16 au 26 novembre 2026 : dix jours d'affichage
+    // figé, le flow pilotant toujours l'interrupteur).
+    const silentSince = this._silentSince(a);
+    const modeKey = silentSince ? 'flow-silent' : this._mode(a);
     const m = MODES[modeKey];
 
     // Accent + icon
@@ -471,9 +476,13 @@ class CumulusSolaireCard extends HTMLElement {
 
     // v5: so.state is the canonical human-readable mode label from the flow;
     // a.reason holds the detailed "why".
-    this._el.heroTitle.textContent = so.state || m.title;
+    this._el.heroTitle.textContent = silentSince ? m.title : (so.state || m.title);
     let reason = a.reason || '';
-    if (a.degraded_sonde === true && a.sonde_down_hours > 0) {
+    if (silentSince) {
+      const d = new Date(silentSince);
+      const when = d.toLocaleString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+      reason = `Aucune publication du flow depuis ${when} : vérifier Node-RED (nœud sensor, serveur HA). Affichage figé.`;
+    } else if (a.degraded_sonde === true && a.sonde_down_hours > 0) {
       reason += `${reason ? ' · ' : ''}sonde HS depuis ${a.sonde_down_hours} h`;
     }
     this._el.heroReason.textContent = reason;
@@ -855,6 +864,14 @@ class CumulusSolaireCard extends HTMLElement {
       warn: s.warn === true,
       status: i === firedIdx ? 'fired' : (i < firedIdx ? 'pass' : 'skip'),
     }));
+  }
+
+  // Horodatage de la dernière publication si elle date de plus de 10 min
+  // (le flow publie chaque minute), sinon null. Ancien flow sans last_update : null.
+  _silentSince(a) {
+    const t = a.last_update ? new Date(a.last_update).getTime() : NaN;
+    if (isNaN(t)) return null;
+    return Date.now() - t > 10 * 60 * 1000 ? t : null;
   }
 
   _mode(a) {

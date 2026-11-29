@@ -2,6 +2,36 @@
 
 Modifications notables de ce dépôt, listées ci-dessous.
 
+## [Unreleased]
+
+Corrections tirées de l'historique HA du 22 au 29 novembre 2026.
+
+### Flow cumulus — apprentissage
+
+- **Biais Solcast long terme figé à 1** : arrondi à 0,001 avant d'être stocké,
+  il ne bougeait que de ≈ 0,0007 × écart par minute, aussitôt effacé par
+  l'arrondi. `solcast_bias_long` valait 1,000 chaque jour alors que la
+  production réelle allait de 0,33 à 0,93 fois la prévision du jour. Les plans
+  de demain (anti-légionelle, confort) comptaient donc sur tout le soleil
+  annoncé. Biais du jour et profil de fond stockés eux aussi sans arrondi (le
+  profil, arrondi au watt, restait figé à moins de 30 W de la mesure).
+- **Valeurs apprises reprises du sensor HA** quand le contexte du flow est
+  vide (onglet supprimé à la mise à jour, autre stockage de contexte) :
+  profil de fond, biais long terme, refroidissement, rendement et nombre de
+  sessions. Le 26 novembre, le rendement était reparti du réglage (0,69 au lieu
+  de 0,47 appris) et le compteur de sessions de 26 à 0.
+- **Date du dernier 60 °C reprise** de la même façon : repartir de
+  « maintenant » reportait l'anti-légionelle jusqu'à dix jours de plus.
+- Simulation : scénarios 27 (biais à 60 % sur 4 jours) et 28 (contexte perdu),
+  tous deux en échec sur la version précédente.
+
+### Carte cumulus
+
+- **État « Flow muet »** quand `sensor.cumulus_automation` n'a pas été publié
+  depuis plus de 10 min. Du 16 au 26 novembre, le sensor est resté figé alors
+  que le flow pilotait toujours l'interrupteur : la carte affichait « Cible
+  atteinte » pendant des chauffes.
+
 ## [v2.1.0] - 2026-11-16
 
 ### Flow cumulus — minimum garanti près de la limite basse

@@ -149,4 +149,9 @@ msg.sunAvailable = (sunE?.state === 'above_horizon' || sunE?.state === 'below_ho
     && msg.nextSetting !== null && msg.nextRising !== null;
 msg.sunUp = msg.sunAvailable ? sunE.state === 'above_horizon' : null;
 
+// --- Dernier sensor publié par ce flow ---
+// HA le conserve d'un déploiement à l'autre : les valeurs apprises et la date
+// du dernier 60 °C en sont reprises si le contexte du flow a été perdu.
+msg.prevSensorAttrs = g['sensor.cumulus_automation']?.attributes || null;
+
 return msg;

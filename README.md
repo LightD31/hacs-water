@@ -186,8 +186,13 @@ simulations. Ne pas éditer les JSON à la main.
 
 Les identifiants des onglets et des sensors sont conservés : les entités
 `sensor.cumulus_automation` et `sensor.clim_automation` restent les mêmes, et le
-contexte persistant (dernier 60 °C, détection manuelle) est repris. Les valeurs
-apprises démarrent de leurs défauts et convergent en quelques jours.
+contexte persistant (dernier 60 °C, détection manuelle) est repris. Si le
+contexte du flow a été perdu (onglet supprimé puis déployé), le flow cumulus
+reprend du dernier `sensor.cumulus_automation` publié, que HA conserve, la date
+du dernier 60 °C et ses valeurs apprises (profil de fond, biais Solcast long
+terme, refroidissement, rendement) ; un message dans le journal Node-RED
+l'indique. Sans ce sensor, elles démarrent de leurs défauts et convergent en
+quelques jours.
 
 ### Ordre et dépendances
 
