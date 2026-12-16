@@ -2,6 +2,14 @@
 
 Modifications notables de ce dépôt, listées ci-dessous.
 
+## [Unreleased]
+
+### Carte cumulus
+
+- **« Aucune douche attendue » affiché à tort la nuit** : le flow ne calcule les
+  douches attendues que de jour. Soleil couché, la carte donne le rythme
+  habituel. Affichage seul, les chauffes n'étaient pas touchées.
+
 ## [v2.2.0] - 2026-12-16
 
 Corrections tirées de l'historique HA du 22 au 29 novembre 2026, puis prise en
