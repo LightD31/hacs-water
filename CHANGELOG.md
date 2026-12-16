@@ -2,7 +2,7 @@
 
 Modifications notables de ce dépôt, listées ci-dessous.
 
-## [Unreleased]
+## [v2.2.1] - 2026-12-16
 
 ### Carte cumulus
 

@@ -16,7 +16,7 @@
  * Aucune dépendance hormis ha-icon (fourni par HA).
  */
 
-const VERSION = '2.2.0';
+const VERSION = '2.2.1';
 
 console.info(
   `%c CUMULUS-SOLAIRE-CARD %c v${VERSION} `,
