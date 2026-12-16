@@ -57,9 +57,15 @@ compte des douches, de l'occupation et des vacances.
 
 ### Carte cumulus
 
-- États **Réserve de douches**, **Préparation du retour**, **Mode vacances** et
-  **Maison vide** ; douches du jour, douches en réserve et personnes à la maison
-  dans le détail ; interrupteur **Mode vacances** dans les réglages.
+- **Carte refaite** autour de trois questions : que se passe-t-il, y a-t-il assez
+  d'eau chaude, quand chauffe-t-il. Ballon dessiné avec sa couche froide,
+  **douches en réserve** face aux douches attendues, prochaine chauffe en clair,
+  frise unique soleil + chauffes jusqu'à demain soir. Cadran, pastilles et bande
+  stratégie disparaissent ; le détail passe sous « Pourquoi ? ».
+- **Panneau Vacances** : date de retour facultative, « Je pars » / « Je suis
+  rentré ». Prévient si le flow installé ne connaît pas encore le mode.
+- Mise en page selon la largeur de la carte et non de l'écran. Les options
+  existantes restent valables.
 - **État « Flow muet »** quand le sensor affiché n'a pas été publié depuis plus
   de 10 min. Du 16 au 26 novembre, après un ré-import, Node-RED publiait dans un
   doublon (`sensor.cumulus_automation_2`) : la carte, restée sur l'entité

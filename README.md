@@ -200,22 +200,32 @@ Solcast inexploitable (≥ 12 h), mode vacances resté allumé après le retour.
 
 ## Carte cumulus
 
-- **Hero** : icône et titre selon la règle décisive du flow (désactivé, pause
-  manuelle, légionelle, minimum garanti, chauffe solaire, stockage gratuit,
-  attente du soleil, solaire amont, cible atteinte…). Pulsation pendant une
-  chauffe.
-- **Bande stratégie** : le besoin qui mène, son seuil, la part réseau prévue et
-  l'heure du premier créneau ; dépliée, le chemin de décision du flow puis le
-  détail de chaque plan et des valeurs apprises.
-- **Cadran 270°** de la température de l'eau, repères `min_temp`, `stop_temp`,
-  `reach_for` et 60 °C quand l'anti-légionelle est due.
-- **Courbe Solcast** du jour et de demain, **créneaux retenus par le plan** en
-  bandes vertes (le créneau en cours plus soutenu), curseur « maintenant ».
-- **Pastilles** : production, surplus, jours depuis le dernier 60 °C, ballon
-  solaire amont, **part solaire de la chauffe du jour**, thermostat coupé.
+La carte répond à trois questions, de haut en bas :
+
+- **Que se passe-t-il ?** L'état du flow et une phrase d'explication.
+  L'en-tête passe en rouge en cas de panne ; si le flow ne publie plus, le reste
+  de la carte est grisé.
+- **Assez d'eau chaude ?** Le ballon dessiné, eau chaude en haut, eau froide
+  entrée par le bas, résistance allumée pendant une chauffe. À côté, les
+  **douches en réserve** face à celles attendues d'ici le prochain bon soleil :
+  un pommeau par douche, gris pour ce qui manque. Sans
+  [capteur d'humidité](#douches--ce-que-la-sonde-ne-voit-pas), la température et
+  sa position par rapport à la cible et au minimum.
+- **Quand chauffe-t-il ?** La prochaine plage et sa part de réseau, puis une
+  frise de maintenant à demain soir : soleil prévu et chauffes prévues (toucher
+  ou survoler pour le détail). Demain exige `forecast_entity_tomorrow`.
+
+Suivent quatre tuiles (chauffe du jour et part solaire, échange avec le réseau,
+anti-légionelle, ballon solaire amont) et trois boutons :
+
+- **Vacances** : date de retour facultative, puis « Je pars ». Visible si
+  `input_boolean.mode_vacances` existe ; `controls.vacation: false` le masque.
+  Hors du verrou des réglages, puisqu'il faut déjà deux gestes.
+- **Pourquoi ?** : chemin de décision du flow, plans et valeurs apprises.
+- **Réglages** : voir [plus bas](#panneau-réglages).
 
 La carte reste compatible avec l'ancien flow : en l'absence de `rule`, elle
-reprend l'affichage par fenêtre et seuils fixes.
+affiche la raison publiée et la fenêtre de chauffe.
 
 ## Import dans Node-RED
 
@@ -384,7 +394,7 @@ Notifications : plus aucune température de pièce (≥ 2 h), unité injoignable
 cumulus l'est pour son propre sensor. Les deux cartes partagent les mêmes
 composants : en-tête avec interrupteur d'automatisation, chemin de décision,
 tuiles, panneau de réglages, curseurs et verrou ; seule la partie centrale
-(budget et pièces ici, cadran et courbe solaire pour le cumulus) diffère.
+(budget et pièces ici, ballon et prochaine chauffe pour le cumulus) diffère.
 
 - **Hero** : état et raison, icône et couleur selon le routeur — désactivée →
   ralenti (eau chaude prioritaire, ou surplus en baisse) → rafraîchissement /
@@ -640,12 +650,13 @@ Champ Solcast affiché (`pv_estimate`, `pv_estimate10`, `pv_estimate90`) aligné
 
 ### Panneau réglages
 
-Panneau « Réglages » (icône ⚙ en bas de la carte, repliable) : six contrôles, chacun pilotant un helper HA :
+Bouton « Réglages » en bas de la carte. Contrôles et helpers HA pilotés :
 
 | Clé `controls` | Type | Helper par défaut | Notes |
 |---|---|---|---|
 | `enabled` | toggle | `input_boolean.cumulus_automation_enabled` | Activation/désactivation de l'automatisation entière |
-| `vacation` | toggle | `input_boolean.mode_vacances` | [Mode vacances](#occupation-maison-vide-et-vacances). Optionnel, ligne masquée en l'absence de l'helper. |
+| `vacation` | toggle | `input_boolean.mode_vacances` | [Mode vacances](#occupation-maison-vide-et-vacances). Dans le panneau « Vacances », masqué en l'absence de l'helper. |
+| `vacation_return` | date et heure | `input_datetime.retour_vacances` | Retour, facultatif. Dans le panneau « Vacances ». |
 | `target` | slider | `input_number.cumulus_target_temp` | Cible de confort (°C), atteinte au soleil |
 | `min` | slider | `input_number.cumulus_min_temp` | Minimum garanti (°C), réseau accepté pour le tenir |
 | `efficiency` | slider | `input_number.cumulus_efficiency` | Rendement de départ, rendement appris en sous-titre |
@@ -746,17 +757,17 @@ Palette cohérente pour toutes les couleurs d'état :
 | ✅ Cible atteinte | Bleu `#1e88e5` | règle `idle` |
 | 🤖 Désactivée | Gris `#9e9e9e` | `enabled = false` |
 
-Pulsation de l'icône et shimmer de la barre d'accent pendant une chauffe (minimum, légionelle, solaire, stockage).
+Couleur de l'icône d'état, qui pulse pendant une chauffe (minimum, légionelle, solaire, stockage).
 
 ## Interaction
 
-Tap sur la carte → pop-up « more-info » de `sensor.cumulus_automation` (tous les attributs visibles).
+Tap sur l'état, le ballon ou les tuiles → pop-up « more-info » de `sensor.cumulus_automation` (tous les attributs visibles).
 
 ## Compatibilité
 
-- Home Assistant 2023.1+
+- Home Assistant 2023.1+, navigateur gérant les requêtes de conteneur CSS (2023)
 - Aucune dépendance externe (`ha-icon` fourni par HA)
-- Responsive : empilement vertical dial + courbe sous 520 px
+- Mise en page selon la largeur de la carte, vérifiée de 320 à 760 px
 
 ## Licence
 

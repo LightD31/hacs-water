@@ -102,6 +102,7 @@ const attrs = {
     shower_litres: msg.showerLitres,
     shower_kwh: msg.showerKwh != null && msg.eff ? Math.round(msg.showerKwh / msg.eff * 100) / 100 : null,
     tank_mean_temp: msg.tankMean,
+    inlet_temp: msg.inletTemp,
     people_home: msg.people,
     house_empty: msg.houseEmpty === true,
     vacation_on: msg.vacationOn === true,
