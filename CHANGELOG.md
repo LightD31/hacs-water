@@ -2,7 +2,7 @@
 
 Modifications notables de ce dépôt, listées ci-dessous.
 
-## [Unreleased]
+## [v2.2.0] - 2026-12-16
 
 Corrections tirées de l'historique HA du 22 au 29 novembre 2026, puis prise en
 compte des douches, de l'occupation et des vacances.
@@ -32,8 +32,8 @@ compte des douches, de l'occupation et des vacances.
   `input_datetime.retour_vacances`. Stockage gratuit seulement, ballon prêt (61 °C
   si l'eau a stagné plus de 7 jours) pour l'heure du retour.
 - Simulation : ballon stratifié en 20 couches, scénarios 29 à 38. Sur dix jours
-  simulés à trois douches par jour, douche la plus froide de 46 à 51 °C et
-  plus de chauffe de nuit.
+  simulés à trois douches par jour, douche la plus froide à 51 °C au lieu
+  de 46 °C, et aucune chauffe de nuit.
 
 ### Flow cumulus — apprentissage
 
