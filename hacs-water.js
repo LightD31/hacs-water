@@ -28,7 +28,7 @@
  * Aucune dépendance hormis ha-icon (fourni par HA).
  */
 
-const VERSION = '2.2.0';
+const VERSION = '2.2.1';
 
 console.info(
   `%c CUMULUS-SOLAIRE-CARD %c v${VERSION} `,
@@ -579,7 +579,15 @@ class CumulusSolaireCard extends HTMLElement {
 
       const by = this._sunReturn(a) ? `d'ici ${when(this._sunReturn(a))}` : 'd\'ici le prochain soleil';
       if (a.vacation_active || a.house_empty) verdict('mdi:home-off-outline', 'soft', a.vacation_active ? 'Mode vacances, aucune douche attendue' : 'Maison vide, aucune douche attendue');
-      else if (need == null || need === 0) verdict('mdi:check-circle', 'good', 'Aucune douche attendue ' + by);
+      else if (need == null) {
+        // Le flow ne compte les douches attendues que de jour, pour préparer la
+        // nuit : soleil couché, seul le rythme habituel est connu.
+        const day = Number(a.showers_per_person) * Number(a.people_home);
+        if (day > 0) verdict(left >= day ? 'mdi:check-circle' : 'mdi:information-outline', left >= day ? 'good' : 'soft',
+          `Rythme habituel : ${num(day)} douche${day >= 2 ? 's' : ''} par jour`);
+        else verdict('mdi:information-outline', 'soft', 'Besoin de la nuit inconnu');
+      }
+      else if (need === 0) verdict('mdi:check-circle', 'good', 'Aucune douche attendue ' + by);
       else {
         const s = need >= 2 ? 's' : '';
         const wanted = `${num(need, need % 1 ? 1 : 0)} douche${s} attendue${s} ${by}`;
@@ -1758,7 +1766,7 @@ window.customCards.push({
  * Aucune dépendance hormis ha-icon (fourni par HA).
  */
 
-const VERSION = '2.2.0';
+const VERSION = '2.2.1';
 
 console.info(
   `%c CLIM-SOLAIRE-CARD %c v${VERSION} `,
