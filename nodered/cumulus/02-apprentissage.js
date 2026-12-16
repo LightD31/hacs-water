@@ -5,6 +5,7 @@
 //   - biais de Solcast sur la production réelle (jour courant et long terme)
 //   - vitesse de refroidissement du ballon, puisages compris (°C/h)
 //   - rendement réel de la chauffe (°C gagnés par kWh consommé)
+//   - énergie réellement stockée et eau tirée par douche (nœud Douches)
 // Plus le surplus lissé, seule grandeur comparée au seuil du plan : le lissage
 // absorbe nuages et bouilloires sans hystérésis de 5 min à attendre.
 
@@ -37,10 +38,24 @@ if (getF('decayRate') == null && isNum(prev.decay_c_per_h)) {
     setF('decayRate', clamp(prev.decay_c_per_h, 0.02, 4));
     seeded.push('decay_c_per_h');
 }
-if (getF('effLearned') == null && isNum(prev.efficiency_learned)) {
-    setF('effLearned', clamp(prev.efficiency_learned, 0.3, 1));
-    setF('effSamples', isNum(prev.efficiency_samples) ? Math.max(0, Math.round(prev.efficiency_samples)) : 0);
+// efficiency_session : rendement par session entière, publié à part depuis que
+// le rendement ballon homogène existe ; avant, efficiency_learned le portait.
+const prevSess = isNum(prev.efficiency_session) ? prev.efficiency_session
+    : prev.efficiency_basis === undefined ? prev.efficiency_learned : undefined;
+if (getF('effLearned') == null && isNum(prevSess)) {
+    const n = isNum(prev.efficiency_session) ? prev.efficiency_session_samples : prev.efficiency_samples;
+    setF('effLearned', clamp(prevSess, 0.3, 1));
+    setF('effSamples', isNum(n) ? Math.max(0, Math.round(n)) : 0);
     seeded.push('efficiency_learned');
+}
+if (getF('effMixed') == null && isNum(prev.efficiency_mixed)) {
+    setF('effMixed', clamp(prev.efficiency_mixed, 0.3, 1));
+    setF('effMixedSamples', isNum(prev.efficiency_mixed_samples) ? Math.max(0, Math.round(prev.efficiency_mixed_samples)) : 0);
+    seeded.push('efficiency_mixed');
+}
+if (getF('showerLitres') == null && isNum(prev.shower_litres)) {
+    setF('showerLitres', clamp(prev.shower_litres, 20, 90));
+    seeded.push('shower_litres');
 }
 if (seeded.length) node.warn('Valeurs apprises reprises du sensor HA : ' + seeded.join(', '));
 const MIN_DRAW_W = 100;               // en dessous : résistance non alimentée
@@ -148,7 +163,10 @@ let decay = getF('decayRate');
 if (decay == null) decay = DEFAULT_DECAY;
 if (msg.tempAvailable) {
     let ref = getF('decayRef');
-    if (msg.heating || !ref) {
+    // Une douche a son propre poste (énergie tirée) : la tranche qui la contient,
+    // et l'heure qui suit, ne disent rien du refroidissement.
+    const afterShower = msg.showerAware && msg.lastShowerAt && now - msg.lastShowerAt < 3600 * 1000;
+    if (msg.heating || !ref || afterShower) {
         ref = { t: now, temp: msg.temp };
     } else if (now - ref.t >= 3600 * 1000) {
         const h = (now - ref.t) / 3600000;
@@ -204,11 +222,109 @@ if (msg.heating && msg.tempAvailable) {
     sess = null;
 }
 setF('heatSession', sess);
-msg.effLearned = effLearned == null ? null : Math.round(effLearned * 100) / 100;
-msg.effSamples = effSamples;
-// Réglage utilisateur tant que l'apprentissage n'a pas trois sessions
-msg.eff = (effLearned != null && effSamples >= 3) ? clamp(effLearned, 0.3, 1) : msg.effSetting;
-msg.effSource = (effLearned != null && effSamples >= 3) ? 'appris' : 'réglage';
+msg.effSession = effLearned == null ? null : Math.round(effLearned * 100) / 100;
+msg.effSessionSamples = effSamples;
+
+// --- Énergie réellement stockée : température moyenne du ballon ---
+// La résistance est en bas : après des douches, elle réchauffe d'abord l'eau
+// froide du fond, et la sonde ne bouge pas pendant une à trois heures. La
+// température MOYENNE se suit par bilan : + chauffe, − refroidissement,
+// − douches. Elle ne dépasse jamais la sonde, et s'y recale dès que celle-ci
+// monte pendant une chauffe : le ballon est alors homogène.
+//   - à ce recalage, l'écart du bilan corrige l'eau tirée par douche ;
+//   - au-delà, °C gagnés par kWh = rendement vrai. Le rendement par session
+//     entière ci-dessus mélangeait le réchauffage du fond (0,49 appris pour
+//     0,83 réel) : trop de besoin sans douche, pas assez après plusieurs.
+const DEFAULT_SHOWER_L = 40;          // litres à 40 °C
+const SHOWER_T = 40;
+const MIXED_RISE = 0.4;               // °C de hausse qui signent un ballon homogène
+const DEFAULT_INLET = 15;
+let effMixed = getF('effMixed');
+let effMixedSamples = getF('effMixedSamples') || 0;
+let showerL = getF('showerLitres');
+if (showerL == null) showerL = DEFAULT_SHOWER_L;
+const effReady = effMixed != null && effMixedSamples >= 3;
+
+if (msg.showerAware) {
+    msg.eff = effReady ? clamp(effMixed, 0.3, 1) : msg.effSetting;
+    msg.effSource = effReady ? 'appris' : 'réglage';
+    msg.effBasis = 'mixed';
+} else {
+    // Sans capteur de douches, le rendement par session porte seul, en moyenne,
+    // le réchauffage du fond.
+    const ready = effLearned != null && effSamples >= 3;
+    msg.eff = ready ? clamp(effLearned, 0.3, 1) : msg.effSetting;
+    msg.effSource = ready ? 'appris' : 'réglage';
+    msg.effBasis = 'session';
+}
+
+// Eau froide : ce que livre le ballon solaire amont, branché en série
+msg.inletTemp = msg.solarTankAvailable ? clamp(msg.solarTankTemp, 5, 60) : DEFAULT_INLET;
+const kwhPerLitre = 4.186 / 3600 * Math.max(0, SHOWER_T - msg.inletTemp);
+
+let tank = getF('tankState');
+if (msg.tempAvailable && (!tank || !msg.showerAware)) {
+    // Point de départ, ou mode sans capteur : moyenne = sonde
+    tank = { mean: msg.temp, showers: 0, heatMin: null, mixed: false, mark: null };
+}
+if (tank) {
+    if (draw > 0) tank.mean += draw * dtMs / 3600000 / 1000 * msg.eff / msg.kwhPerDeg;
+    tank.mean -= clamp(decay, 0.02, 1) * dtMs / 3600000;
+    if (msg.showerDrawn > 0) {
+        tank.mean -= msg.showerDrawn * showerL * kwhPerLitre / msg.kwhPerDeg;
+        tank.showers += msg.showerDrawn;
+        tank.mixed = false;
+        tank.heatMin = null;
+        tank.mark = null;
+    }
+    if (msg.tempAvailable && msg.heating) {
+        if (tank.heatMin == null || msg.temp < tank.heatMin) tank.heatMin = msg.temp;
+        if (!tank.mixed && msg.temp >= tank.heatMin + MIXED_RISE - 1e-6) {
+            // Recalage. Bilan au-dessus de la sonde : les douches ont tiré plus
+            // que prévu ; en dessous : moins. Les autres puisages (cuisine) sont
+            // portés au compte des douches, en moyenne.
+            if (tank.showers >= 1 && kwhPerLitre > 0.005) {
+                const errL = (tank.mean - msg.temp) * msg.kwhPerDeg / kwhPerLitre / tank.showers;
+                showerL = clamp(showerL + 0.3 * clamp(errL, -30, 30), 20, 90);
+                setF('showerLitres', showerL);
+            }
+            tank.mixed = true;
+            tank.showers = 0;
+            tank.mark = { temp: msg.temp, last: msg.temp, kwh: 0 };
+        } else if (tank.mark) {
+            tank.mark.kwh += draw * dtMs / 3600000 / 1000;
+            tank.mark.last = msg.temp;
+        }
+        if (tank.mixed) tank.mean = msg.temp;
+    } else if (!msg.heating) {
+        if (tank.mark) {
+            const dT = tank.mark.last - tank.mark.temp;
+            if (tank.mark.kwh >= 0.4 && dT >= 1.5) {
+                const sample = clamp(msg.kwhPerDeg * dT / tank.mark.kwh, 0.3, 1);
+                effMixed = effMixed == null ? sample : effMixed + 0.3 * (sample - effMixed);
+                effMixedSamples++;
+                setF('effMixed', effMixed);
+                setF('effMixedSamples', effMixedSamples);
+            }
+            tank.mark = null;
+        }
+        tank.mixed = false;
+        tank.heatMin = null;
+    }
+    tank.mean = Math.max(tank.mean, Math.min(msg.inletTemp, msg.tempAvailable ? msg.temp : msg.inletTemp));
+    setF('tankState', tank);
+}
+msg.effMixed = effMixed == null ? null : Math.round(effMixed * 100) / 100;
+msg.effMixedSamples = effMixedSamples;
+msg.effLearned = msg.effBasis === 'mixed' ? msg.effMixed : msg.effSession;
+msg.effSamples = msg.effBasis === 'mixed' ? msg.effMixedSamples : msg.effSessionSamples;
+// Moyenne publiée et planifiée : bornée par la sonde. Le bilan garde sa valeur
+// libre, l'écart sert à l'apprentissage.
+msg.tankMean = !msg.tempAvailable ? null
+    : (msg.showerAware && tank) ? Math.round(Math.min(tank.mean, msg.temp) * 100) / 100 : msg.temp;
+msg.showerLitres = Math.round(showerL * 10) / 10;
+msg.showerKwh = Math.max(0.1, showerL * kwhPerLitre);       // kWh thermiques par douche
+msg.showersSinceFull = tank && msg.showerAware ? Math.round(tank.showers * 10) / 10 : 0;
 
 // --- Bilan énergétique du jour ---
 // Part solaire instantanée de la chauffe = min(1, surplus potentiel / tirage).

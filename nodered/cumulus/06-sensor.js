@@ -17,6 +17,7 @@ const plans = (msg.plans || []).map(p => ({
     shortfall: p.shortfall === true,
     daylight_only: p.daylightOnly === true,
     fallback: p.fallback === true,
+    for_showers: p.forShowers === true,
     first_slot: iso(p.firstSlot),
     slot_count: (p.slots || []).length
 }));
@@ -83,6 +84,30 @@ const attrs = {
     efficiency_source: msg.effSource,
     efficiency_learned: msg.effLearned,
     efficiency_samples: msg.effSamples || 0,
+    efficiency_basis: msg.effBasis,
+    efficiency_mixed: msg.effMixed,
+    efficiency_mixed_samples: msg.effMixedSamples || 0,
+    efficiency_session: msg.effSession,
+    efficiency_session_samples: msg.effSessionSamples || 0,
+
+    // --- Douches et occupation ---
+    shower_aware: msg.showerAware === true,
+    shower_now: msg.showerNow === true,
+    last_shower_at: iso(msg.lastShowerAt),
+    showers_today: msg.showersToday || 0,
+    showers_since_full: msg.showersSinceFull || 0,
+    showers_left: msg.showersLeft,
+    showers_expected: msg.showersExpected,
+    showers_per_person: msg.showersPerPerson != null ? Math.round(msg.showersPerPerson * 100) / 100 : null,
+    shower_litres: msg.showerLitres,
+    shower_kwh: msg.showerKwh != null && msg.eff ? Math.round(msg.showerKwh / msg.eff * 100) / 100 : null,
+    tank_mean_temp: msg.tankMean,
+    inlet_temp: msg.inletTemp,
+    people_home: msg.people,
+    house_empty: msg.houseEmpty === true,
+    vacation_on: msg.vacationOn === true,
+    vacation_active: msg.vacationActive === true,
+    vacation_return: iso(msg.vacationReturnAt),
 
     // --- Prévisions ---
     forecast_field: msg.forecastField,

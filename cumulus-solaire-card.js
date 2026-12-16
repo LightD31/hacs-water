@@ -4,15 +4,14 @@
  * Custom Lovelace card pour le sensor.cumulus_automation produit par
  * le flow Node-RED du cumulus solaire (planification au surplus).
  *
- * Sections :
- *   1. Hero (état + raison + heure)
- *   2. Bande stratégie : plan qui mène la chauffe, seuil, créneaux, valeurs
- *      apprises, chemin de décision publié par le flow
- *   3. Cadran 270° température eau
- *   4. Courbe Solcast avec les créneaux retenus par le plan + curseur "now"
- *   5. Pastilles : production / surplus / légionelle / solaire amont / part
- *      solaire du jour
- *   6. Réglages (sliders + toggle, repliable, verrouillés par défaut)
+ * Répond à trois questions, dans l'ordre :
+ *   1. Que se passe-t-il ?      état du flow, une phrase d'explication
+ *   2. Assez d'eau chaude ?     ballon dessiné (eau chaude en haut, froide en
+ *      bas), douches en réserve face à celles attendues
+ *   3. Quand chauffe-t-il ?     prochaine plage, frise soleil + chauffes
+ * Puis quatre tuiles (énergie du jour, réseau, hygiène, ballon solaire) et
+ * trois panneaux : vacances, « Pourquoi ? » (chemin de décision), réglages
+ * (verrouillés par défaut).
  *
  * Aucune dépendance hormis ha-icon (fourni par HA).
  */
@@ -40,6 +39,10 @@ const MODES = {
   'heating':             { color: '#43a047', icon: 'mdi:water-boiler',              title: 'Chauffe au solaire',        active: true  },
   'floor':               { color: '#fb8c00', icon: 'mdi:shield-alert-outline',      title: 'Minimum garanti',           active: true  },
   'floor-ahead':         { color: '#43a047', icon: 'mdi:weather-sunset-down',       title: 'Anticipation de la nuit',   active: true  },
+  'reserve':             { color: '#fb8c00', icon: 'mdi:shower-head',               title: 'Réserve de douches',        active: true  },
+  'return':              { color: '#43a047', icon: 'mdi:home-import-outline',       title: 'Préparation du retour',     active: true  },
+  'vacation':            { color: '#26a69a', icon: 'mdi:beach',                     title: 'Mode vacances',             active: false },
+  'house-empty':         { color: '#757575', icon: 'mdi:home-off-outline',          title: 'Maison vide',               active: false },
   'sensor-grace':        { color: '#fb8c00', icon: 'mdi:thermometer-alert',         title: 'Sonde en attente, état maintenu', active: false },
   'storage':             { color: '#2e7d32', icon: 'mdi:transmission-tower-export', title: 'Stockage gratuit',          active: true  },
   'waiting':             { color: '#1e88e5', icon: 'mdi:weather-sunny-alert',       title: 'Attente du soleil',         active: false },
@@ -50,6 +53,9 @@ const MODES = {
 
 const DEFAULT_CONTROLS = {
   enabled:         { entity: 'input_boolean.cumulus_automation_enabled', label: 'Automatisation',     type: 'toggle' },
+  vacation:        { entity: 'input_boolean.mode_vacances',              label: 'Mode vacances',      type: 'toggle', icon: 'mdi:beach',
+                     optional: true },
+  vacation_return: { entity: 'input_datetime.retour_vacances',           label: 'Retour de vacances', type: 'datetime', optional: true },
   target:          { entity: 'input_number.cumulus_target_temp',         label: 'Cible',              type: 'slider', icon: 'mdi:thermometer-check',
                      desc: "Atteinte au soleil seulement, sur les meilleurs créneaux d'ici demain soir" },
   min:             { entity: 'input_number.cumulus_min_temp',            label: 'Minimum',            type: 'slider', icon: 'mdi:thermometer-low',
@@ -62,16 +68,41 @@ const DEFAULT_CONTROLS = {
                      desc: "Capacité thermique du ballon, base du calcul d'énergie à fournir" },
 };
 
-const CONTROL_ORDER = ['enabled', 'target', 'min', 'efficiency', 'tank'];
+const CONTROL_ORDER = ['enabled', 'vacation', 'vacation_return', 'target', 'min', 'efficiency', 'tank'];
 
-// Formats communs avec la carte clim : « 1 600 W », « 20.0 °C »
 const nbsp = '\u202f';   // espace fine insécable, comme la carte clim
+const num = (v, digits = 1) => (v == null || isNaN(v)) ? '—'
+  : Number(v).toLocaleString('fr-FR', { minimumFractionDigits: digits, maximumFractionDigits: digits });
 const fmtW = (v, signed = false) => {
   if (v == null || isNaN(v)) return '—';
   const n = Math.round(v);
   return `${signed && n >= 0 ? '+' : ''}${n.toLocaleString('fr-FR').replace(/\s/g, nbsp)}${nbsp}W`;
 };
-const fmtT = (v, digits = 1) => (v == null || isNaN(v)) ? '—' : `${Number(v).toFixed(digits)}${nbsp}°C`;
+const fmtT = (v, digits = 1) => (v == null || isNaN(v)) ? '—' : `${num(v, digits)}${nbsp}°C`;
+const pad = (n) => String(n).padStart(2, '0');
+const hhmm = (t) => { const d = new Date(t); return `${pad(d.getHours())}h${pad(d.getMinutes())}`; };
+// « 17h27 », « demain 10h00 », « mer. 17h27 », « 3 janv. 17h27 »
+const when = (t) => {
+  const d = new Date(t), n = new Date();
+  const days = Math.round((new Date(d.toDateString()) - new Date(n.toDateString())) / 86400000);
+  const day = days === 0 ? '' : days === 1 ? 'demain ' : days === -1 ? 'hier '
+    : d.toLocaleDateString('fr-FR', Math.abs(days) > 6 ? { day: 'numeric', month: 'short' } : { weekday: 'short' }) + ' ';
+  return day + hhmm(t);
+};
+// Heure locale au format d'un champ datetime-local
+const localIso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+
+// Couleur de l'eau, du bleu (≤ 20 °C) au rouge (≥ 60 °C) en passant par l'orange.
+// Teintes assez sombres pour que le texte blanc reste lisible.
+const WATER = [[20, [42, 111, 181]], [38, [94, 98, 160]], [46, [196, 98, 16]], [60, [201, 52, 26]]];
+const waterColor = (t) => {
+  const i = WATER.findIndex(([x]) => t <= x);
+  if (i === 0) return `rgb(${WATER[0][1]})`;
+  if (i < 0) return `rgb(${WATER[WATER.length - 1][1]})`;
+  const [x0, c0] = WATER[i - 1], [x1, c1] = WATER[i];
+  return `rgb(${c0.map((c, k) => Math.round(c + (c1[k] - c) * (t - x0) / (x1 - x0)))})`;
+};
+
 
 class CumulusSolaireCard extends HTMLElement {
   static getStubConfig() {
@@ -134,7 +165,7 @@ class CumulusSolaireCard extends HTMLElement {
   }
 
   getCardSize() {
-    return this._config.show_settings === 'expanded' ? 9 : 6;
+    return this._config.show_settings === 'expanded' ? 12 : 8;
   }
 
   // ---------- Build ----------
@@ -144,218 +175,146 @@ class CumulusSolaireCard extends HTMLElement {
     this.shadowRoot.innerHTML = `
       <style>${this._css()}</style>
       <ha-card>
-        <div class="accent" id="accent"></div>
-        <div class="hero" id="hero">
-          <div class="hero-icon" id="heroIcon">
-            <ha-icon id="heroIconEl" icon="mdi:water-boiler-auto"></ha-icon>
+        <div class="header" id="header">
+          <div class="state-icon" id="stateIcon"><ha-icon id="stateIconEl" icon="mdi:water-boiler-auto"></ha-icon></div>
+          <div class="state-text">
+            <div class="state-title" id="stateTitle">—</div>
+            <div class="state-why" id="stateWhy"></div>
           </div>
-          <div class="hero-text">
-            <div class="hero-title" id="heroTitle">—</div>
-            <div class="hero-reason" id="heroReason">—</div>
-          </div>
-          <label class="switch hero-switch" id="heroSwitchWrap" title="Automatisation">
+          <label class="switch" id="heroSwitchWrap" title="Automatisation">
             <input type="checkbox" id="heroSwitch" aria-label="Automatisation">
             <span class="switch-track"><span class="switch-thumb"></span></span>
           </label>
         </div>
         <div class="hero-confirm" id="heroConfirm"></div>
 
-        <div class="strategy" id="strategy">
-          <div class="strategy-why" id="strategyWhy">
-            <ha-icon id="strategyIcon" icon="mdi:strategy"></ha-icon>
-            <span id="strategyWhyText">—</span>
-            <button class="strategy-info" id="strategyInfo" title="Détails" aria-label="Détails">
-              <ha-icon icon="mdi:information-outline"></ha-icon>
-            </button>
-          </div>
-          <div class="strategy-pills" id="strategyPills"></div>
-          <div class="strategy-detail" id="strategyDetail"></div>
-        </div>
-
-        <div class="main">
-          <div class="dial">
-            <svg id="dialSvg" viewBox="0 0 220 200" preserveAspectRatio="xMidYMid meet">
-              <defs>
-                <linearGradient id="csc-fill-grad" x1="0" y1="1" x2="1" y2="0">
-                  <stop offset="0%"   stop-color="#42a5f5"/>
-                  <stop offset="55%"  stop-color="#ffb74d"/>
-                  <stop offset="100%" stop-color="#ef5350"/>
-                </linearGradient>
-              </defs>
-              <path id="dialBg"></path>
-              <path id="dialFill"></path>
-              <g id="dialTicks"></g>
-              <text id="dialTemp"   x="110" y="118" text-anchor="middle">—</text>
-              <text id="dialTarget" x="110" y="148" text-anchor="middle">—</text>
-              <text id="dialUnit"   x="110" y="172" text-anchor="middle">température eau</text>
-            </svg>
-          </div>
-
-          <div class="forecast">
-            <div class="forecast-title">
-              <span>Production solaire du jour</span>
-              <span class="forecast-title-right">
-                <span class="forecast-max" id="forecastMax"></span>
-                <span class="forecast-stale" id="forecastStale"></span>
-              </span>
-            </div>
-            <svg id="forecastSvg" viewBox="0 0 400 110" preserveAspectRatio="none">
-              <defs>
-                <linearGradient id="csc-area-grad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%"   stop-color="#FFC107" stop-opacity="0.55"/>
-                  <stop offset="100%" stop-color="#FFC107" stop-opacity="0.05"/>
-                </linearGradient>
-                <linearGradient id="csc-area-grad-tomorrow" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%"   stop-color="#90A4AE" stop-opacity="0.35"/>
-                  <stop offset="100%" stop-color="#90A4AE" stop-opacity="0.05"/>
-                </linearGradient>
-              </defs>
-              <rect id="forecastWindow"></rect>
-              <g id="forecastSlots"></g>
-              <path id="forecastBand"></path>
-              <path id="forecastArea"></path>
-              <path id="forecastLine"></path>
-              <line id="forecastNow"></line>
-              <g id="forecastTicks"></g>
-            </svg>
-            <div class="forecast-title forecast-title-tomorrow" id="forecastTomorrowTitle" style="display:none">
-              <span>Demain</span>
-              <span class="forecast-max" id="forecastTomorrowMax"></span>
-            </div>
-            <svg id="forecastTomorrowSvg" viewBox="0 0 400 80" preserveAspectRatio="none" style="display:none">
-              <g id="forecastTomorrowSlots"></g>
-              <path id="forecastTomorrowBand"></path>
-              <path id="forecastTomorrowArea"></path>
-              <path id="forecastTomorrowLine"></path>
-              <g id="forecastTomorrowTicks"></g>
-            </svg>
-            <div class="forecast-meta" id="forecastMeta"></div>
+        <div class="now" id="now">
+          <svg class="tank" id="tank" viewBox="0 0 120 190" role="img">
+            <defs>
+              <clipPath id="csc-tank-clip"><rect x="12" y="12" width="96" height="160" rx="26"/></clipPath>
+              <linearGradient id="csc-mix" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" id="mixTop"/><stop offset="100%" id="mixBottom"/>
+              </linearGradient>
+            </defs>
+            <path class="tank-pipe" d="M38 4 V14 M82 4 V14 M42 172 V184 M78 172 V184"/>
+            <g clip-path="url(#csc-tank-clip)">
+              <rect id="tankCold" x="12" width="96"/>
+              <rect id="tankMix"  x="12" width="96" fill="url(#csc-mix)"/>
+              <rect id="tankHot"  x="12" width="96"/>
+              <g class="bubbles"><circle cx="42" cy="146" r="3"/><circle cx="60" cy="146" r="2.2"/><circle cx="77" cy="146" r="2.7"/></g>
+              <path class="coil" d="M34 160 q4.3 -12 8.6 0 t8.6 0 t8.6 0 t8.6 0 t8.6 0 t8.6 0"/>
+            </g>
+            <rect class="tank-shell" x="12" y="12" width="96" height="160" rx="26"/>
+            <text class="tank-temp" id="tankTemp" x="60" y="62" text-anchor="middle">—</text>
+            <text class="tank-sub"  id="tankSub"  x="60" y="80" text-anchor="middle"></text>
+            <text class="tank-cold-label" id="tankColdLabel" x="60" text-anchor="middle"></text>
+          </svg>
+          <div class="supply">
+            <div class="supply-label" id="supplyLabel"></div>
+            <div class="supply-value"><span id="supplyNumber">—</span> <span class="supply-unit" id="supplyUnit"></span></div>
+            <div class="heads" id="heads" aria-hidden="true"></div>
+            <div class="verdict" id="verdict"><ha-icon id="verdictIcon"></ha-icon><span id="verdictText"></span></div>
+            <div class="supply-foot" id="supplyFoot"></div>
           </div>
         </div>
 
-        <div class="chips" id="chips"></div>
-
-        <div class="settings" id="settings">
-          <div class="settings-toggle" id="settingsToggle">
-            <span class="settings-toggle-label">
-              <ha-icon icon="mdi:tune-variant"></ha-icon>
-              <span>Réglages</span>
-            </span>
-            <ha-icon class="chevron" id="chevron" icon="mdi:chevron-down"></ha-icon>
+        <div class="next" id="next">
+          <div class="next-head">
+            <ha-icon id="nextIcon" icon="mdi:clock-outline"></ha-icon>
+            <div><span class="next-title" id="nextTitle"></span> <span class="next-sub" id="nextSub"></span></div>
           </div>
-          <div class="settings-content" id="settingsContent"></div>
+          <div class="timeline" id="timeline" tabindex="0" role="img">
+            <svg id="timelineSvg"></svg>
+            <div class="tip" id="tip"></div>
+          </div>
+          <div class="legend">
+            <span><i class="key sun"></i>Soleil prévu</span>
+            <span><i class="key heat"></i>Chauffe prévue</span>
+            <span class="stale" id="stale"></span>
+          </div>
         </div>
+
+        <div class="tiles" id="tiles"></div>
+
+        <div class="actions" id="actions">
+          <button class="action" id="btnVacation" aria-expanded="false"><ha-icon icon="mdi:beach"></ha-icon><span>Vacances</span></button>
+          <button class="action" id="btnWhy" aria-expanded="false"><ha-icon icon="mdi:help-circle-outline"></ha-icon><span>Pourquoi\u00a0?</span></button>
+          <button class="action" id="btnSettings" aria-expanded="false"><ha-icon icon="mdi:tune-variant"></ha-icon><span>Réglages</span></button>
+        </div>
+
+        <div class="panel" id="panelVacation">
+          <p class="panel-text" id="vacText"></p>
+          <div class="vac-form">
+            <label class="vac-date" id="vacDateWrap">Retour <span class="soft">(facultatif)</span>
+              <input type="datetime-local" id="vacDate">
+            </label>
+            <button class="btn" id="vacSave">Changer la date</button>
+            <button class="btn primary" id="vacToggle"></button>
+          </div>
+          <p class="panel-text warn" id="vacWarn"></p>
+        </div>
+        <div class="panel" id="panelWhy"></div>
+        <div class="panel settings-content" id="settingsContent"></div>
       </ha-card>
     `;
 
-    this._el = {
-      card:         this.shadowRoot.querySelector('ha-card'),
-      accent:       this.shadowRoot.querySelector('#accent'),
-      hero:         this.shadowRoot.querySelector('#hero'),
-      heroIcon:     this.shadowRoot.querySelector('#heroIcon'),
-      heroIconEl:   this.shadowRoot.querySelector('#heroIconEl'),
-      heroTitle:    this.shadowRoot.querySelector('#heroTitle'),
-      heroReason:   this.shadowRoot.querySelector('#heroReason'),
-      heroSwitch:   this.shadowRoot.querySelector('#heroSwitch'),
-      heroSwitchWrap: this.shadowRoot.querySelector('#heroSwitchWrap'),
-      heroConfirm:  this.shadowRoot.querySelector('#heroConfirm'),
-      dialBg:       this.shadowRoot.querySelector('#dialBg'),
-      dialFill:     this.shadowRoot.querySelector('#dialFill'),
-      dialTicks:    this.shadowRoot.querySelector('#dialTicks'),
-      dialTemp:     this.shadowRoot.querySelector('#dialTemp'),
-      dialTarget:   this.shadowRoot.querySelector('#dialTarget'),
-      forecastWindow: this.shadowRoot.querySelector('#forecastWindow'),
-      forecastSlots:  this.shadowRoot.querySelector('#forecastSlots'),
-      forecastTomorrowSlots: this.shadowRoot.querySelector('#forecastTomorrowSlots'),
-      forecastBand:   this.shadowRoot.querySelector('#forecastBand'),
-      forecastArea:   this.shadowRoot.querySelector('#forecastArea'),
-      forecastLine:   this.shadowRoot.querySelector('#forecastLine'),
-      forecastNow:    this.shadowRoot.querySelector('#forecastNow'),
-      forecastTicks:  this.shadowRoot.querySelector('#forecastTicks'),
-      forecastMeta:   this.shadowRoot.querySelector('#forecastMeta'),
-      forecastStale:  this.shadowRoot.querySelector('#forecastStale'),
-      forecastMax:    this.shadowRoot.querySelector('#forecastMax'),
-      forecastTomorrowTitle: this.shadowRoot.querySelector('#forecastTomorrowTitle'),
-      forecastTomorrowMax:   this.shadowRoot.querySelector('#forecastTomorrowMax'),
-      forecastTomorrowSvg:   this.shadowRoot.querySelector('#forecastTomorrowSvg'),
-      forecastTomorrowBand:  this.shadowRoot.querySelector('#forecastTomorrowBand'),
-      forecastTomorrowArea:  this.shadowRoot.querySelector('#forecastTomorrowArea'),
-      forecastTomorrowLine:  this.shadowRoot.querySelector('#forecastTomorrowLine'),
-      forecastTomorrowTicks: this.shadowRoot.querySelector('#forecastTomorrowTicks'),
-      chips:        this.shadowRoot.querySelector('#chips'),
-      strategy:         this.shadowRoot.querySelector('#strategy'),
-      strategyIcon:     this.shadowRoot.querySelector('#strategyIcon'),
-      strategyWhyText:  this.shadowRoot.querySelector('#strategyWhyText'),
-      strategyInfo:     this.shadowRoot.querySelector('#strategyInfo'),
-      strategyPills:    this.shadowRoot.querySelector('#strategyPills'),
-      strategyDetail:   this.shadowRoot.querySelector('#strategyDetail'),
-      settings:     this.shadowRoot.querySelector('#settings'),
-      settingsToggle: this.shadowRoot.querySelector('#settingsToggle'),
-      settingsContent: this.shadowRoot.querySelector('#settingsContent'),
-      chevron:      this.shadowRoot.querySelector('#chevron'),
-    };
+    this._el = {};
+    for (const el of this.shadowRoot.querySelectorAll('[id]')) this._el[el.id] = el;
+    const e = this._el;
 
-    // Click on hero/main → more-info (skip settings)
-    [this._el.hero, this.shadowRoot.querySelector('.main'), this._el.chips].forEach(zone => {
-      zone.addEventListener('click', (e) => {
+    // Tap sur l'état ou le ballon → pop-up « more-info »
+    for (const zone of [e.header, e.now, e.tiles]) {
+      zone.addEventListener('click', () => {
         const ev = new Event('hass-more-info', { bubbles: true, composed: true });
         ev.detail = { entityId: this._config.entity };
         this.dispatchEvent(ev);
       });
-    });
+    }
 
-    // Interrupteur d'automatisation de l'en-tête. Hors du verrou des réglages,
-    // il est donc gardé par une confirmation, dans les deux sens.
-    this._el.heroSwitchWrap.addEventListener('click', (e) => e.stopPropagation());
-    this._el.heroConfirm.addEventListener('click', (e) => e.stopPropagation());
-    this._el.heroSwitch.addEventListener('change', () => {
-      const sw = this._el.heroSwitch;
+    // Interrupteur d'automatisation. Hors du verrou des réglages, il est donc
+    // gardé par une confirmation, dans les deux sens.
+    e.heroSwitchWrap.addEventListener('click', (ev) => ev.stopPropagation());
+    e.heroSwitch.addEventListener('change', () => {
       const ctrl = this._config.controls.enabled;
       const so = ctrl && this._hass.states[ctrl.entity];
       const isOn = !!so && so.state === 'on';
-      sw.checked = isOn;   // l'interrupteur ne bouge qu'une fois confirmé
+      e.heroSwitch.checked = isOn;   // l'interrupteur ne bouge qu'une fois confirmé
       if (!ctrl || !so || this._readOnly()) return;
-      this._confirm(this._el.heroConfirm,
+      this._confirm(e.heroConfirm,
         isOn ? 'Couper l\'automatisation ? Le cumulus ne sera plus piloté.'
              : 'Réactiver l\'automatisation du cumulus ?',
         isOn ? 'Couper' : 'Activer',
         () => this._setToggle(ctrl.entity, !isOn));
     });
 
-    // Strategy strip: info toggles detail, clicks inside strip don't bubble to more-info
-    this._strategyExpanded = false;
-    this._el.strategy.addEventListener('click', (e) => e.stopPropagation());
-    this._el.strategyInfo.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this._strategyExpanded = !this._strategyExpanded;
-      this._el.strategy.classList.toggle('expanded', this._strategyExpanded);
-    });
-
-    // Settings panel: stop propagation so it doesn't trigger more-info
-    this._el.settings.addEventListener('click', (e) => e.stopPropagation());
-    this._el.settings.addEventListener('input', (e) => e.stopPropagation());
-    this._el.settings.addEventListener('change', (e) => e.stopPropagation());
-
-    // Settings panel visibility
-    if (this._config.show_settings === false) {
-      this._el.settings.style.display = 'none';
-    } else if (this._config.show_settings === 'expanded') {
-      this._el.settingsContent.classList.add('expanded');
-      this._el.settingsToggle.classList.add('expanded');
-      this._el.settingsToggle.style.display = 'none'; // no toggle row
-    } else {
-      // collapsible (default), starts collapsed
-      this._el.settingsToggle.addEventListener('click', () => {
-        const isOpen = this._el.settingsContent.classList.toggle('expanded');
-        this._el.settingsToggle.classList.toggle('expanded', isOpen);
-        if (!isOpen && this._unlocked) this._relock();
-      });
+    // Panneaux, un seul ouvert à la fois
+    this._panels = { vacation: [e.btnVacation, e.panelVacation], why: [e.btnWhy, e.panelWhy], settings: [e.btnSettings, e.settingsContent] };
+    this._openPanel = null;
+    for (const key of Object.keys(this._panels)) {
+      this._panels[key][0].addEventListener('click', () => this._togglePanel(key));
+    }
+    if (this._config.show_settings === false || this._config.show_settings === 'expanded') {
+      delete this._panels.settings;
+      e.btnSettings.style.display = 'none';
+      e.settingsContent.classList.toggle('open', this._config.show_settings === 'expanded');
     }
 
-    // Build settings rows once
+    e.vacToggle.addEventListener('click', () => this._vacationToggle());
+    e.vacSave.addEventListener('click', () => this._vacationSaveDate());
     this._buildSettings();
-
+    this._bindTimeline();
     this._built = true;
+  }
+
+  _togglePanel(key) {
+    const open = this._openPanel === key ? null : key;
+    this._openPanel = open;
+    for (const [k, [btn, panel]] of Object.entries(this._panels)) {
+      btn.setAttribute('aria-expanded', String(k === open));
+      panel.classList.toggle('open', k === open);
+    }
+    if (open !== 'settings' && this._unlocked) this._relock();
+    if (open === 'vacation') this._fillVacationDate();
   }
 
   _buildSettings() {
@@ -377,14 +336,14 @@ class CumulusSolaireCard extends HTMLElement {
 
     for (const key of CONTROL_ORDER) {
       const ctrl = this._config.controls[key];
-      if (!ctrl) continue;
+      if (!ctrl || key.startsWith('vacation')) continue;   // panneau Vacances
 
       if (ctrl.type === 'toggle') {
         const row = document.createElement('div');
         row.className = 'setting-row toggle-row';
         row.innerHTML = `
           <div class="setting-label">
-            <ha-icon icon="mdi:robot"></ha-icon>
+            <ha-icon icon="${ctrl.icon || 'mdi:robot'}"></ha-icon>
             <span>${this._escape(ctrl.label)}</span>
           </div>
           <label class="switch">
@@ -451,14 +410,16 @@ class CumulusSolaireCard extends HTMLElement {
   // ---------- Render ----------
 
   _render() {
+    if (!this._built) return;
+    const e = this._el;
     const so = this._hass?.states?.[this._config.entity];
     if (!so) {
-      this._el.heroTitle.textContent = `Entité introuvable`;
-      this._el.heroReason.textContent = this._config.entity;
+      e.stateTitle.textContent = 'Entité introuvable';
+      e.stateWhy.textContent = this._config.entity;
       return;
     }
+    const a = this._attrs = so.attributes || {};
 
-    const a = so.attributes || {};
     // Le flow publie chaque minute. Sensor figé : ce qui suit date de sa
     // dernière publication. 16 au 26 novembre 2026 : après un ré-import,
     // Node-RED publiait dans un doublon (sensor.cumulus_automation_2), la carte
@@ -466,336 +427,479 @@ class CumulusSolaireCard extends HTMLElement {
     const silentSince = this._silentSince(a);
     const modeKey = silentSince ? 'flow-silent' : this._mode(a);
     const m = MODES[modeKey];
-
-    // Accent + icon
     this.style.setProperty('--csc-accent', m.color);
-    this._el.accent.classList.toggle('active', m.active);
-    this._el.heroIcon.style.background = m.color + '22';
-    this._el.heroIcon.style.color = m.color;
-    this._el.heroIcon.classList.toggle('active', m.active);
-    this._el.heroIconEl.setAttribute('icon', m.icon);
-
-    // v5: so.state is the canonical human-readable mode label from the flow;
-    // a.reason holds the detailed "why".
-    this._el.heroTitle.textContent = silentSince ? m.title : (so.state || m.title);
-    let reason = a.reason || '';
-    if (silentSince) {
-      const d = new Date(silentSince);
-      const when = d.toLocaleString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
-      reason = `Aucune publication du flow depuis ${when} : flow arrêté, ou sensor publié sous un autre nom (doublon « _2 » après un ré-import). Affichage figé.`;
-    } else if (a.degraded_sonde === true && a.sonde_down_hours > 0) {
-      reason += `${reason ? ' · ' : ''}sonde HS depuis ${a.sonde_down_hours} h`;
-    }
-    this._el.heroReason.textContent = reason;
+    e.header.classList.toggle('alert', m.color === '#e53935');
+    for (const el of [e.now, e.next, e.tiles]) el.classList.toggle('frozen', !!silentSince);
+    e.stateIcon.classList.toggle('active', m.active);
+    e.stateIconEl.setAttribute('icon', m.icon);
+    e.stateTitle.textContent = silentSince ? m.title : (so.state || m.title);
+    e.stateWhy.textContent = silentSince
+      ? `Aucune publication du flow depuis ${when(silentSince)} : flow arrêté, ou sensor publié sous un autre nom (doublon « _2 » après un ré-import). Affichage figé.`
+      : this._why(a);
 
     this._renderHeroSwitch();
-    this._renderStrategy(a);
-    this._renderDial(a);
-    this._renderForecast(a);
-    this._renderForecastTomorrow(a);
-    this._renderChips(a);
+    this._renderTank(a);
+    this._renderSupply(a);
+    this._renderNext(a);
+    this._renderTimeline(a);
+    this._renderTiles(a);
+    this._renderVacation(a);
+    this._renderWhy(a);
     this._renderSettings(a);
   }
 
-  // ---------- Strategy strip ----------
+  // Le « bon soleil » vaut minuit quand la prévision n'en contient aucun
+  _sunReturn(a) {
+    if (!a.sun_return) return null;
+    const d = new Date(a.sun_return);
+    return d.getHours() >= 5 && d.getHours() < 21 && d.getTime() > Date.now() ? a.sun_return : null;
+  }
 
-  _renderStrategy(a) {
-    if (a.rule !== undefined) {
-      const p = this._planStrategy(a);
-      this._applyStrategy(a, p.icon, p.why, p.accent, p.pills, p.rows);
+  // Une phrase : ce que fait le flow et pour quoi
+  _why(a) {
+    const lead = (Array.isArray(a.plans) ? a.plans : []).find(p => p.id === a.lead_plan);
+    if (a.rule === undefined) return a.reason || '';   // flow antérieur à la planification
+    if (a.enabled === false) return 'Le cumulus n\'est plus piloté';
+    if (a.manual_hold_active) return 'Interrupteur actionné à la main'
+      + (a.manual_hold_until ? `, reprise automatique à ${hhmm(a.manual_hold_until)}` : '');
+    if (a.legionella_blocked) return 'Le thermostat du ballon coupe avant 60 °C : le régler plus haut';
+    if (a.rule === 'sensor_grace') return 'Sonde momentanément indisponible, état maintenu 5 min';
+    if (a.degraded_sonde) return 'Sonde du ballon en panne'
+      + (a.sonde_down_hours > 0 ? ` depuis ${a.sonde_down_hours} h` : '') + ' : seul le surplus solaire chauffe l\'eau';
+    if (a.legionella_critical) return 'Plus de 10 jours sans 60 °C : cycle d\'hygiène immédiat';
+    if (a.solar_covers_target === true && a.desired !== 'on') return `Le ballon solaire fournit déjà l'eau à ${num(a.solar_upstream_temp, 0)} °C`;
+    if (a.rule === 'vacation') return a.vacation_return
+      ? `Seul le surplus solaire chauffe l'eau, prête pour ${when(a.vacation_return)}`
+      : 'Seul le surplus solaire chauffe l\'eau, reprise à la première arrivée';
+    if (a.rule === 'house_empty') return 'Personne depuis plus de 24 h : seul le surplus solaire chauffe l\'eau';
+    const night = this._sunReturn(a) ? ` avant le soleil (${when(this._sunReturn(a))})` : ' avant le prochain soleil';
+    switch (lead && lead.id) {
+      case 'storage': return 'Le surplus solaire, qui partirait au réseau, est stocké en eau chaude';
+      case 'floor': return `L'eau approche du minimum de ${num(a.min_temp, 0)} °C`;
+      case 'floor_ahead': return lead.for_showers
+        ? `De quoi couvrir les douches attendues${night}`
+        : `Sans appoint, l'eau passerait sous ${num(a.stop_temp, 0)} °C${night}`;
+      case 'reserve': return `Le ballon ne couvre pas les douches attendues${night}`;
+      case 'return': return `Eau chaude pour votre retour, ${when(a.vacation_return || lead.deadline)}`;
+      case 'legionella': return a.sun_up === false && a.desired !== 'on'
+        ? 'Cycle d\'hygiène à 60 °C, reprise au lever du soleil'
+        : 'Cycle d\'hygiène : l\'eau monte à 60 °C au moins tous les 10 jours';
+      case 'comfort': return a.desired === 'on' ? `Le soleil chauffe l'eau vers ${num(a.reach_for, 0)} °C`
+        : `Le meilleur soleil est attendu pour chauffer vers ${num(a.reach_for, 0)} °C`;
+      case undefined: return 'L\'eau est assez chaude';
+      default: return a.reason || '';
+    }
+  }
+
+  _heating(a) {
+    return a.current_switch === 'on' && a.thermostat_tripped !== true;
+  }
+
+  // ---------- Ballon ----------
+
+  // L'eau chaude est en haut, l'eau froide entre par le bas. La part chaude
+  // vient du bilan du flow (moyenne du ballon) ; sans capteur de douches, elle
+  // est inconnue et le ballon est dessiné d'un seul tenant.
+  _renderTank(a) {
+    const e = this._el;
+    const TOP = 12, H = 160;
+    const temp = a.water_temp != null && a.temp_sensor_available !== false ? Number(a.water_temp) : null;
+    const inlet = Number(a.inlet_temp ?? a.solar_upstream_temp ?? 15);
+    let hot = 1;
+    if (temp != null && a.shower_aware === true && a.tank_mean_temp != null && temp - inlet > 5) {
+      hot = Math.max(0, Math.min(1, (Number(a.tank_mean_temp) - inlet) / (temp - inlet)));
+      if (hot > 0.93) hot = 1;   // écart de mesure, pas une vraie couche froide
+    }
+    const mixH = hot < 1 ? 14 : 0;
+    const hotH = Math.max(0, H * hot - mixH / 2);
+    const set = (el, y, h) => { el.setAttribute('y', y.toFixed(1)); el.setAttribute('height', Math.max(0, h).toFixed(1)); };
+    set(e.tankHot, TOP, hotH);
+    set(e.tankMix, TOP + hotH, mixH);
+    set(e.tankCold, TOP + hotH, H - hotH);
+    const hotColor = temp == null ? '#8a8a8a' : waterColor(temp);
+    const coldColor = waterColor(inlet);
+    e.tankHot.setAttribute('fill', hotColor);
+    e.tankCold.setAttribute('fill', coldColor);
+    e.mixTop.setAttribute('stop-color', hotColor);
+    e.mixBottom.setAttribute('stop-color', coldColor);
+    e.tank.classList.toggle('heating', this._heating(a));
+    e.tankTemp.textContent = temp != null ? `${num(temp, 0)}°` : '—';
+    e.tankSub.textContent = temp == null ? 'sonde muette' : this._heating(a) ? `vers ${num(a.reach_for ?? a.target_temp, 0)}°` : 'en haut';
+    if (hot === 1 && temp != null && !this._heating(a)) e.tankSub.textContent = '';
+    // Étiquette de la zone froide, entre la limite et la résistance
+    const room = TOP + H - 28 - (TOP + hotH + mixH);
+    e.tankColdLabel.textContent = hot < 1 && room > 14 ? `froid ${num(inlet, 0)}°` : '';
+    e.tankColdLabel.setAttribute('y', (TOP + hotH + mixH + Math.min(room, 40) / 2 + 5).toFixed(1));
+    e.tank.setAttribute('aria-label', temp == null ? 'Sonde du ballon indisponible'
+      : `Ballon : eau à ${num(temp, 0)} degrés${hot < 1 ? `, ${Math.round(hot * 100)} % chaude` : ''}`);
+  }
+
+  // ---------- Y a-t-il assez d'eau chaude ? ----------
+
+  _renderSupply(a) {
+    const e = this._el;
+    const temp = a.water_temp != null && a.temp_sensor_available !== false ? Number(a.water_temp) : null;
+    const verdict = (icon, tone, text) => {
+      e.verdictIcon.setAttribute('icon', icon);
+      e.verdict.className = `verdict ${tone}`;
+      e.verdictText.textContent = text;
+    };
+    const foot = [];
+    const aware = a.shower_aware === true && a.showers_left != null;
+    e.heads.style.display = aware ? '' : 'none';
+
+    if (aware) {
+      // Demi-douches partout, pour que nombre, pommeaux et verdict s'accordent
+      const half = (v) => Math.round(Number(v) * 2) / 2;
+      const left = half(a.showers_left);
+      const need = a.showers_expected != null ? half(a.showers_expected) : null;
+      e.supplyLabel.textContent = 'Eau chaude pour';
+      e.supplyNumber.textContent = left < 0.5 ? '0' : num(left, left % 1 ? 1 : 0);
+      e.supplyUnit.textContent = left >= 2 ? 'douches' : 'douche';
+
+      // Pommeaux gris : ce qui manque pour les douches attendues
+      const n = Math.min(8, Math.max(1, Math.ceil(left), Math.ceil(need || 0)));
+      e.heads.innerHTML = Array.from({ length: n }, (_, i) => {
+        const fill = Math.max(0, Math.min(1, left - i));
+        return `<span class="head"><ha-icon icon="mdi:shower-head"></ha-icon>`
+          + `<span class="head-fill" style="width:${fill * 100}%"><ha-icon icon="mdi:shower-head"></ha-icon></span></span>`;
+      }).join('');
+
+      const by = this._sunReturn(a) ? `d'ici ${when(this._sunReturn(a))}` : 'd\'ici le prochain soleil';
+      if (a.vacation_active || a.house_empty) verdict('mdi:home-off-outline', 'soft', a.vacation_active ? 'Mode vacances, aucune douche attendue' : 'Maison vide, aucune douche attendue');
+      else if (need == null || need === 0) verdict('mdi:check-circle', 'good', 'Aucune douche attendue ' + by);
+      else {
+        const s = need >= 2 ? 's' : '';
+        const wanted = `${num(need, need % 1 ? 1 : 0)} douche${s} attendue${s} ${by}`;
+        if (left > need) verdict('mdi:check-circle', 'good', `Assez : ${wanted}`);
+        else if (left === need) verdict('mdi:check-circle', 'good', `Juste assez : ${wanted}`);
+        else verdict('mdi:alert', left < 1 ? 'bad' : 'warn', `Pas assez : ${wanted}`);
+      }
+      if (a.shower_now) foot.push(['mdi:shower', 'douche en cours']);
+      else foot.push(['mdi:shower', a.showers_today > 0
+        ? `${a.showers_today} aujourd'hui` + (a.last_shower_at ? `, dernière à ${hhmm(a.last_shower_at)}` : '') : 'aucune aujourd\'hui']);
+    } else {
+      e.supplyLabel.textContent = 'Eau du ballon';
+      e.supplyNumber.textContent = temp != null ? num(temp, 1) : '—';
+      e.supplyUnit.textContent = '°C';
+      if (temp == null) verdict('mdi:thermometer-off', 'bad', 'Sonde du ballon indisponible');
+      else if (temp < Number(a.min_temp)) verdict('mdi:alert', 'bad', `Sous le minimum de ${num(a.min_temp, 0)} °C`);
+      else if (temp < Number(a.target_temp)) verdict('mdi:check-circle', 'good', `Au-dessus du minimum de ${num(a.min_temp, 0)} °C`);
+      else verdict('mdi:check-circle', 'good', `Cible de ${num(a.target_temp, 0)} °C atteinte`);
+    }
+    if (a.people_home != null) foot.push(['mdi:account', a.people_home > 0
+      ? `${a.people_home} à la maison` : 'personne à la maison']);
+    e.supplyFoot.innerHTML = foot.map(([icon, t]) => `<span><ha-icon icon="${icon}"></ha-icon>${this._escape(t)}</span>`).join('');
+  }
+
+  // ---------- Prochaine chauffe ----------
+
+  // Créneaux de 30 min regroupés en plages continues
+  _blocks(a) {
+    const SLOT = 30 * 60000;
+    if (a.rule === undefined) {   // flow antérieur : fenêtre unique
+      return a.window_start && a.window_end
+        ? [{ from: new Date(a.window_start).getTime(), to: new Date(a.window_end).getTime() }] : [];
+    }
+    const out = [];
+    const ts = (Array.isArray(a.planned_slots) ? a.planned_slots : [])
+      .map(s => new Date(s).getTime()).filter(t => !isNaN(t)).sort((x, y) => x - y);
+    for (const t of ts) {
+      const last = out[out.length - 1];
+      if (last && t <= last.to) last.to = Math.max(last.to, t + SLOT);
+      else out.push({ from: t, to: t + SLOT });
+    }
+    return out.filter(b => b.to > Date.now());
+  }
+
+  _renderNext(a) {
+    const e = this._el;
+    const lead = (Array.isArray(a.plans) ? a.plans : []).find(p => p.id === a.lead_plan);
+    const blocks = this._blocks(a);
+    const set = (icon, title, sub) => {
+      e.nextIcon.setAttribute('icon', icon);
+      e.nextTitle.textContent = title;
+      e.nextSub.textContent = sub || '';
+    };
+    const need = Number(a.need_kwh || (lead && lead.need_kwh) || 0);
+    const grid = Number((lead && lead.grid_kwh) || 0);
+    const energy = need > 0 ? `${num(need)} kWh, ${grid < 0.05 ? 'tout solaire' : grid > need * 0.95 ? 'sur le réseau' : `dont ${num(grid)} du réseau`}` : '';
+
+    if (this._heating(a)) set('mdi:fire', 'Chauffe en cours', energy && `reste ${energy}`);
+    else if (a.enabled === false) set('mdi:robot-off', 'Aucune chauffe pilotée', 'automatisation coupée');
+    else if (a.manual_hold_active) set('mdi:hand-back-right', 'Pilotage en pause', a.manual_hold_until ? `jusqu'à ${hhmm(a.manual_hold_until)}` : '');
+    else if (blocks.length) {
+      const b = blocks[0];
+      const now = b.from <= Date.now();
+      set('mdi:clock-outline', now ? `Chauffe prévue d'ici ${hhmm(b.to)}` : `Prochaine chauffe ${when(b.from)} – ${hhmm(b.to)}`,
+        (now && lead && lead.threshold_w > 0 ? 'dès que le soleil suffit' : '') || energy);
+    } else if (a.vacation_active && a.vacation_return) set('mdi:beach', `Chauffe avant ${when(a.vacation_return)}`, 'pour le retour');
+    else set('mdi:check', 'Aucune chauffe prévue', 'seul un surplus solaire en lancerait une');
+  }
+
+  // ---------- Frise soleil + chauffes ----------
+
+  _sunPoints(a) {
+    const field = a.forecast_field || 'pv_estimate';
+    const pts = new Map();
+    for (const id of [this._config.forecast_entity, this._config.forecast_entity_tomorrow]) {
+      for (const s of (id && this._hass.states[id]?.attributes?.detailedForecast) || []) {
+        const t = new Date(s.period_start).getTime();
+        if (!isNaN(t)) pts.set(t, Number(s[field] || 0));
+      }
+    }
+    return [...pts].map(([t, kw]) => ({ t, kw })).sort((x, y) => x.t - y.t);
+  }
+
+  _renderTimeline(a) {
+    const e = this._el;
+    const W = Math.max(240, Math.round(e.timeline.clientWidth || 400));
+    const TOP = 20, SUN = 62, LANE = TOP + SUN + 5, LANE_H = 9, H = LANE + LANE_H + 18;
+    const now = Date.now();
+    const midnight = (n) => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + n); return d.getTime(); };
+    const all = this._sunPoints(a);
+    // Deux jours connus : de maintenant à demain soir. Sinon la journée entière.
+    const two = all.some(p => p.t >= midnight(1));
+    const t0 = two ? Math.max(midnight(0), now - 2 * 3600000) : midnight(0);
+    const t1 = midnight(two ? 2 : 1);
+    const x = (t) => (t - t0) / (t1 - t0) * W;
+    const pts = all.filter(p => p.t >= t0 - 1800000 && p.t < t1);
+    // Échelle d'au moins 1 kW : un jour gris doit avoir l'air gris
+    const max = Math.max(1, ...pts.map(p => p.kw));
+    const y = (kw) => TOP + SUN - kw / max * SUN;
+    const blocks = this._blocks(a);
+    this._frise = { t0, t1, W, pts, blocks, TOP, bottom: LANE + LANE_H };
+
+    const out = [];
+    const days = two ? [0, 1] : [0];
+    for (const d of days) {
+      const from = Math.max(t0, midnight(d));
+      const kwh = pts.filter(p => p.t >= midnight(d) && p.t < midnight(d + 1) && p.t + 1800000 > (d === 0 ? now : 0))
+        .reduce((s, p) => s + p.kw / 2, 0);
+      const label = d === 0 ? `Aujourd'hui${two ? '' : ` · reste ${num(kwh)} kWh`}` : `Demain · ${num(kwh)} kWh de soleil`;
+      if (d > 0) out.push(`<line class="day" x1="${x(from).toFixed(1)}" x2="${x(from).toFixed(1)}" y1="4" y2="${LANE + LANE_H}"/>`);
+      const span = x(midnight(d + 1)) - x(from);
+      if (span > label.length * 5.6) out.push(`<text class="day-label" x="${(x(from) + (d ? 6 : 0)).toFixed(1)}" y="12">${label}</text>`);
+    }
+    if (pts.length > 1) {
+      const line = pts.map((p, i) => `${i ? 'L' : 'M'}${x(p.t + 900000).toFixed(1)} ${y(p.kw).toFixed(1)}`).join('');
+      const base = TOP + SUN;
+      out.push(`<path class="sun-area" d="${line}L${x(pts[pts.length - 1].t + 900000).toFixed(1)} ${base}L${x(pts[0].t + 900000).toFixed(1)} ${base}Z"/>`);
+      out.push(`<path class="sun-line" d="${line}"/>`);
+    } else out.push(`<text class="empty" x="${W / 2}" y="${TOP + SUN / 2}" text-anchor="middle">Prévision solaire indisponible</text>`);
+    out.push(`<line class="base" x1="0" x2="${W}" y1="${TOP + SUN + 0.5}" y2="${TOP + SUN + 0.5}"/>`);
+    out.push(`<rect class="lane" x="0" y="${LANE}" width="${W}" height="${LANE_H}" rx="4.5"/>`);
+    for (const b of blocks) {
+      const x0 = Math.max(0, x(b.from)), x1 = Math.min(W, x(b.to));
+      if (x1 > x0) out.push(`<rect class="heat" x="${x0.toFixed(1)}" y="${LANE}" width="${Math.max(5, x1 - x0).toFixed(1)}" height="${LANE_H}" rx="4"/>`);
+    }
+    for (let t = t0 - (t0 - midnight(0)) % 3600000; t < t1; t += 3600000) {
+      const h = new Date(t).getHours();
+      if (h % 6 || x(t) < 10 || x(t) > W - 12) continue;
+      out.push(`<text class="hour" x="${x(t).toFixed(1)}" y="${H - 5}" text-anchor="middle">${h} h</text>`);
+    }
+    out.push(`<line class="nowline" x1="${x(now).toFixed(1)}" x2="${x(now).toFixed(1)}" y1="${TOP - 2}" y2="${LANE + LANE_H}"/>`);
+    out.push('<line class="cross" id="cross" y1="0" y2="0" style="display:none"/>');
+
+    e.timelineSvg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    e.timelineSvg.style.height = `${H}px`;
+    e.timelineSvg.innerHTML = out.join('');
+    e.timeline.setAttribute('aria-label', `Soleil prévu et chauffes. ${e.nextTitle.textContent}`);
+    e.stale.textContent = a.solcast_stale === true ? `Prévision vieille de ${a.solcast_age_hours ?? '?'} h` : '';
+    if (this._tipT != null) this._showTip(this._tipT);
+  }
+
+  _bindTimeline() {
+    const el = this._el.timeline;
+    const at = (ev) => {
+      const r = el.getBoundingClientRect();
+      const f = this._frise;
+      if (f && r.width) this._showTip(f.t0 + (ev.clientX - r.left) / r.width * (f.t1 - f.t0));
+    };
+    const hide = () => this._showTip(null);
+    el.addEventListener('pointermove', at);
+    el.addEventListener('pointerdown', at);
+    el.addEventListener('pointerleave', hide);
+    el.addEventListener('blur', hide);
+    el.addEventListener('keydown', (ev) => {
+      const step = { ArrowLeft: -1, ArrowRight: 1 }[ev.key];
+      if (!step) return;
+      ev.preventDefault();
+      this._showTip((this._tipT ?? Date.now()) + step * 1800000);
+    });
+    if (typeof ResizeObserver !== 'undefined') {
+      if (this._resize) this._resize.disconnect();
+      this._resize = new ResizeObserver(() => {
+        const w = Math.round(el.clientWidth);
+        if (w && this._frise && w !== this._frise.W && this._attrs) this._renderTimeline(this._attrs);
+      });
+      this._resize.observe(el);
+    }
+  }
+
+  _showTip(t) {
+    const f = this._frise, tip = this._el.tip, cross = this.shadowRoot.getElementById('cross');
+    if (t == null || !f || !f.pts.length) {
+      this._tipT = null;
+      tip.style.display = 'none';
+      if (cross) cross.style.display = 'none';
       return;
     }
-    const mode = a.tomorrow_mode;
+    const first = f.pts[0].t, last = f.pts[f.pts.length - 1].t;
+    const slot = Math.max(first, Math.min(last, Math.floor(t / 1800000) * 1800000));
+    const p = f.pts.find(q => q.t === slot);
+    this._tipT = slot;
+    const cx = (slot + 900000 - f.t0) / (f.t1 - f.t0) * f.W;
+    cross.setAttribute('x1', cx); cross.setAttribute('x2', cx);
+    cross.setAttribute('y1', f.TOP); cross.setAttribute('y2', f.bottom);
+    cross.style.display = '';
+    const heat = f.blocks.some(b => slot < b.to && slot + 1800000 > b.from);
+    tip.textContent = `${when(slot)} · ${p ? this._fmtKw(p.kw) : '—'}${heat ? ' · chauffe prévue' : ''}`;
+    tip.style.display = 'block';
+    const w = tip.offsetWidth;
+    tip.style.left = `${Math.max(0, Math.min(f.W - w, cx - w / 2))}px`;
+  }
 
-    let icon = 'mdi:strategy';
-    let why = '';
-    let accentVar = null;
+  // ---------- Tuiles ----------
 
-    if (a.manual_hold_active) {
-      icon = 'mdi:hand-back-right';
-      why = 'Commande manuelle détectée, automatisation en pause';
-      accentVar = '#8e24aa';
-    } else if (a.legionella_blocked) {
-      icon = 'mdi:alert-octagon-outline';
-      why = 'Anti-légionelle forcé, thermostat mécanique probablement coupé avant 62°C';
-      accentVar = '#e53935';
-    } else if (a.degraded_sonde) {
-      icon = 'mdi:thermometer-off';
-      why = 'Sonde HS, mode dégradé (solaire / anti-injection uniquement)';
-      accentVar = '#e53935';
-    } else if (a.legionella_critical) {
-      icon = 'mdi:bacteria';
-      why = 'Cycle anti-légionelle critique, chauffe forcée';
-      accentVar = '#e53935';
-    } else if (a.legionella_critical_pending) {
-      icon = 'mdi:bacteria';
-      why = 'Anti-légionelle critique, chauffe planifiée aux heures creuses';
-      accentVar = '#fb8c00';
-    } else if (a.legionella_due) {
-      icon = 'mdi:bacteria-outline';
-      why = 'Cycle anti-légionelle à programmer, cible remontée à 62°C';
-      accentVar = '#fb8c00';
-    } else if (a.solar_covers_target === true && a.desired !== 'on') {
-      icon = 'mdi:solar-power-variant';
-      const t = (a.solar_upstream_temp != null) ? `${Number(a.solar_upstream_temp).toFixed(0)}°C` : 'à la cible';
-      why = `Cumulus solaire amont à ${t}, appoint électrique en veille`;
-      accentVar = '#26a69a';
-    } else if (mode === 'good') {
-      icon = 'mdi:weather-sunny';
-      why = 'Demain ensoleillé, seuil solaire relevé dans l\'attente d\'un meilleur soleil';
-      accentVar = '#43a047';
-    } else if (mode === 'poor') {
-      icon = 'mdi:weather-cloudy';
-      why = 'Demain faible, seuil solaire abaissé pour la captation du moindre soleil';
-      accentVar = '#1e88e5';
-    } else if (mode === 'mixed') {
-      icon = 'mdi:weather-partly-cloudy';
-      why = 'Demain moyen, seuil solaire standard';
-      accentVar = '#fb8c00';
-    } else {
-      icon = 'mdi:strategy';
-      why = 'Stratégie standard';
+  _renderTiles(a) {
+    const tiles = [];
+    const watts = (v) => fmtW(Math.abs(Number(v) || 0));
+
+    if (a.heat_kwh_today != null) {
+      const kwh = Number(a.heat_kwh_today), share = a.solar_share_today;
+      tiles.push({ icon: 'mdi:water-boiler', label: 'Chauffe du jour', value: `${num(kwh)} kWh`,
+        bar: kwh > 0 && share != null ? share : null,
+        sub: kwh > 0 && share != null ? `${share} % solaire` : 'rien consommé' });
     }
-
-    // --- Influence pills ---
-    const pills = [];
-    const reach = a.reach_for;
-    const target = a.target_temp;
-    if (reach != null && target != null) {
-      let sub = '= cible';
-      let tone = 'neutral';
-      const delta = Math.round((target - reach) * 10) / 10;
-      if (delta > 0.1) {
-        sub = `↓ −${delta.toFixed(1)}°C report`;
-        tone = 'down';
-      } else if (reach - target > 0.1) {
-        sub = `↑ +${(reach - target).toFixed(1)}°C legio`;
-        tone = 'up';
-      }
-      pills.push({
-        icon: 'mdi:thermometer-check',
-        label: 'Cible',
-        value: `${Number(reach).toFixed(0)}°C`,
-        sub,
-        tone,
-      });
+    if (a.potential_surplus != null || a.grid_power != null) {
+      // grid_power > 0 : soutirage
+      const grid = a.grid_power != null ? Number(a.grid_power) : -Number(a.potential_surplus);
+      tiles.push({ icon: grid > 20 ? 'mdi:transmission-tower-import' : 'mdi:transmission-tower-export',
+        label: grid > 20 ? 'Pris au réseau' : 'Surplus solaire', value: watts(grid),
+        sub: `soleil ${watts(a.solar_power)}` + (a.house_consumption != null ? ` · maison ${watts(a.house_consumption)}` : '') });
     }
-
-    const eff = a.effective_trigger;
-    const base = a.solar_trigger;
-    const mult = a.trig_mult;
-    if (eff != null && base != null) {
-      let sub = '';
-      let tone = 'neutral';
-      if (mult != null && Math.abs(mult - 1) >= 0.02) {
-        const pct = Math.round((mult - 1) * 100);
-        sub = pct >= 0 ? `↑ +${pct}%` : `↓ ${pct}%`;
-        tone = pct >= 0 ? 'up' : 'down';
-      } else {
-        sub = 'standard';
-      }
-      pills.push({
-        icon: 'mdi:solar-power',
-        label: 'Seuil',
-        value: `${Math.round(eff)} W`,
-        sub,
-        tone,
-      });
+    if (a.days_since_high_temp != null) {
+      const d = Math.floor(Number(a.days_since_high_temp));
+      const ago = d <= 0 ? 'aujourd\'hui' : d === 1 ? 'hier' : `il y a ${d} j`;
+      const late = a.legionella_critical || a.legionella_blocked;
+      tiles.push({ icon: late || a.legionella_due ? 'mdi:bacteria' : 'mdi:shield-check', tone: late ? 'bad' : a.legionella_due ? 'warn' : 'good',
+        label: 'Anti-légionelle', value: a.legionella_blocked ? 'Bloqué' : late ? 'En retard' : a.legionella_due ? 'À faire' : 'À jour',
+        sub: a.legionella_due && a.legionella_deadline ? `avant ${when(a.legionella_deadline)}` : `60 °C atteint ${ago}` });
     }
-
-    let winIcon = 'mdi:clock-outline';
-    let winValue = '—';
-    let winSub = '';
-    let winTone = 'neutral';
-    if (a.window_start && a.window_end) {
-      const ws = new Date(a.window_start);
-      const we = new Date(a.window_end);
-      const fmt = (d) => `${String(d.getHours()).padStart(2,'0')}h${String(d.getMinutes()).padStart(2,'0')}`;
-      winValue = `${fmt(ws)}–${fmt(we)}`;
-      if (a.is_forcing === true) {
-        winSub = 'forçage';
-        winTone = 'active';
-        winIcon = 'mdi:flash';
-      } else if (a.in_window === true) {
-        winSub = 'en cours';
-        winTone = 'active';
-      } else {
-        winSub = a.window_avg_w ? `~${Math.round(a.window_avg_w)} W` : 'à venir';
-      }
-    } else if (a.window_skipped_reason) {
-      winValue = 'hors fenêtre';
-      winSub = a.window_skipped_reason;
+    if (a.solar_upstream_temp != null) {
+      tiles.push({ icon: 'mdi:solar-power-variant', label: 'Ballon solaire', value: `${num(a.solar_upstream_temp, 0)} °C`,
+        sub: a.solar_covers_target ? 'fournit l\'eau chaude' : 'alimente ce ballon' });
     }
-    pills.push({
-      icon: winIcon,
-      label: 'Fenêtre',
-      value: winValue,
-      sub: winSub,
-      tone: winTone,
+    this._el.tiles.innerHTML = tiles.map(t => `
+      <div class="tile ${t.tone || ''}">
+        <div class="tile-label"><ha-icon icon="${t.icon}"></ha-icon>${this._escape(t.label)}</div>
+        <div class="tile-value">${this._escape(t.value)}</div>
+        ${t.bar != null ? `<div class="meter"><span style="width:${Math.max(0, Math.min(100, t.bar))}%"></span></div>` : ''}
+        <div class="tile-sub">${this._escape(t.sub)}</div>
+      </div>`).join('');
+  }
+
+  // ---------- Vacances ----------
+
+  _vacationStates() {
+    const c = this._config.controls;
+    return { sw: c.vacation && this._hass.states[c.vacation.entity],
+      ret: c.vacation_return && this._hass.states[c.vacation_return.entity] };
+  }
+
+  _renderVacation(a) {
+    const e = this._el;
+    const { sw, ret } = this._vacationStates();
+    e.btnVacation.style.display = sw ? '' : 'none';
+    if (!sw) { e.panelVacation.classList.remove('open'); return; }
+    const on = sw.state === 'on', ro = this._readOnly();
+    e.btnVacation.classList.toggle('on', on);
+    e.vacDateWrap.style.display = ret ? '' : 'none';
+    e.vacSave.style.display = on && ret ? '' : 'none';
+    e.vacToggle.textContent = on ? 'Je suis rentré' : 'Je pars';
+    for (const el of [e.vacDate, e.vacSave, e.vacToggle]) el.disabled = ro;
+    e.vacText.textContent = !on
+      ? 'À activer en partant, pas la veille : l\'eau n\'est plus tenue au chaud. Avec une date de retour, elle est prête à l\'heure dite ; sans date, elle chauffe à la première arrivée.'
+      : a.vacation_active === true
+        ? (a.vacation_return ? `En vacances. Eau chaude prête pour ${when(a.vacation_return)}.`
+          : 'En vacances, sans date de retour. L\'eau chauffera à la première arrivée : compter quelques heures.')
+        : a.vacation_on === true ? 'Retour détecté, la chauffe a repris. Le mode peut être éteint.'
+          : 'Activé, pris en compte dans la minute.';
+    // Carte et flow se mettent à jour séparément
+    e.vacWarn.textContent = ro ? 'Réservé aux administrateurs.'
+      : a.vacation_on === undefined ? 'Sans effet pour l\'instant : le flow Node-RED installé ne connaît pas encore ce mode.' : '';
+  }
+
+  // Date de l'helper proposée seulement si elle est à venir
+  _fillVacationDate() {
+    const { ret } = this._vacationStates();
+    const v = ret && /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d/.test(ret.state) ? ret.state.slice(0, 16).replace(' ', 'T') : '';
+    this._el.vacDate.value = v > localIso(new Date()) ? v : '';
+  }
+
+  _sendReturn(value) {
+    return this._hass.callService('input_datetime', 'set_datetime', {
+      entity_id: this._config.controls.vacation_return.entity,
+      datetime: `${value.replace('T', ' ')}:00`,
     });
-
-    // --- Detail (expandable) ---
-    const fmtPct = (v) => Math.round(Number(v) * 100) + '%';
-    const rows = [];
-    if (a.tomorrow_score != null) rows.push(['Score demain', fmtPct(a.tomorrow_score)]);
-    if (a.worst_next2_score != null) rows.push(['Pire J+1/J+2', fmtPct(a.worst_next2_score)]);
-    if (a.trig_mult != null) rows.push(['Multiplicateur seuil', `×${Number(a.trig_mult).toFixed(2)}`]);
-    if (a.stop_temp != null) rows.push(['Arrêt du forçage', `${Number(a.stop_temp).toFixed(1)}°C`]);
-    if (a.dt_forcing != null && a.dt_forcing > 0) rows.push(['Besoin forçage', `${Number(a.dt_forcing).toFixed(1)}°C`]);
-    if (a.tank_volume_l != null) rows.push(['Volume ballon', `${a.tank_volume_l} L`]);
-    if (a.sonde_down_hours != null && a.sonde_down_hours > 0) rows.push(['Sonde HS depuis', `${a.sonde_down_hours} h`]);
-    if (a.manual_hold_until) {
-      const t = new Date(a.manual_hold_until);
-      rows.push(['Reprise auto', `${String(t.getHours()).padStart(2,'0')}h${String(t.getMinutes()).padStart(2,'0')}`]);
-    }
-    this._applyStrategy(a, icon, why, accentVar, pills, rows);
   }
 
-  _applyStrategy(a, icon, why, accentVar, pills, rows) {
-    this._el.strategyIcon.setAttribute('icon', icon);
-    this._el.strategyWhyText.textContent = why;
-    if (accentVar) {
-      this._el.strategy.style.setProperty('--strat-accent', accentVar);
-    } else {
-      this._el.strategy.style.removeProperty('--strat-accent');
+  async _vacationSaveDate() {
+    if (this._readOnly()) return;
+    const v = this._el.vacDate.value;
+    if (!v || v <= localIso(new Date())) {
+      this._el.vacWarn.textContent = 'Choisir une date à venir.';
+      return;
     }
-
-    this._el.strategyPills.innerHTML = pills.map(p => `
-      <div class="strat-pill tone-${p.tone}">
-        <ha-icon icon="${p.icon}"></ha-icon>
-        <div class="strat-pill-text">
-          <div class="strat-pill-l">${this._escape(p.label)}</div>
-          <div class="strat-pill-v">${this._escape(p.value)}</div>
-          ${p.sub ? `<div class="strat-pill-s">${this._escape(p.sub)}</div>` : ''}
-        </div>
-      </div>
-    `).join('');
-
-    const ladder = this._decisionLadder(a);
-    const ladderHtml = `
-      <div class="ladder">
-        <div class="ladder-title">Chemin de décision</div>
-        ${ladder.map(s => `
-          <div class="ladder-row st-${s.status}${s.warn ? ' warn' : ''}">
-            <ha-icon icon="${s.status === 'fired' ? 'mdi:arrow-right-bold-circle'
-                          : s.status === 'pass'  ? 'mdi:check'
-                                                 : 'mdi:minus'}"></ha-icon>
-            <span class="ladder-label">${this._escape(s.label)}</span>
-            <span class="ladder-note">${this._escape(s.note || '')}</span>
-          </div>`).join('')}
-      </div>`;
-    this._el.strategyDetail.innerHTML = ladderHtml + rows.map(([k, v]) =>
-      `<div class="strat-detail-row"><span>${this._escape(k)}</span><span>${this._escape(v)}</span></div>`
-    ).join('');
+    await this._sendReturn(v);
   }
 
-  /**
-   * Bande stratégie du flow v4 : le plan qui mène la chauffe, son seuil, ses
-   * créneaux, et ce que le flow a appris de l'installation.
-   */
-  _planStrategy(a) {
-    const hhmm = (iso) => {
-      const d = new Date(iso);
-      return `${String(d.getHours()).padStart(2, '0')}h${String(d.getMinutes()).padStart(2, '0')}`;
-    };
-    // « 17h27 », « demain 10h00 », « mer. 17h27 »
-    const when = (iso) => {
-      const d = new Date(iso), t = new Date();
-      const days = Math.round((new Date(d.toDateString()) - new Date(t.toDateString())) / 86400000);
-      const day = days === 0 ? '' : days === 1 ? 'demain ' : d.toLocaleDateString('fr-FR', { weekday: 'short' }) + ' ';
-      return day + hhmm(iso);
-    };
-    const plans = Array.isArray(a.plans) ? a.plans : [];
-    const lead = plans.find(p => p.id === a.lead_plan) || null;
-    let icon = 'mdi:chart-timeline-variant', accent = null, why;
-    if (a.manual_hold_active) {
-      icon = 'mdi:hand-back-right'; accent = '#8e24aa';
-      why = 'Commande manuelle détectée, automatisation en pause';
-    } else if (a.legionella_blocked) {
-      icon = 'mdi:alert-octagon-outline'; accent = '#e53935';
-      why = 'Anti-légionelle bloquée : le thermostat mécanique coupe avant 60 °C';
-    } else if (a.rule === 'sensor_grace') {
-      icon = 'mdi:thermometer-alert'; accent = '#fb8c00';
-      why = 'Sonde momentanément indisponible (redémarrage HA ou Zigbee2MQTT ?) : état maintenu 5 min';
-    } else if (a.degraded_sonde) {
-      icon = 'mdi:thermometer-off'; accent = '#e53935';
-      why = 'Sonde HS : seul le surplus quasi gratuit chauffe l\'eau';
-    } else if (a.legionella_critical) {
-      icon = 'mdi:bacteria'; accent = '#e53935';
-      why = 'Cycle anti-légionelle échu, chauffe immédiate';
-    } else if (a.solar_covers_target === true && a.desired !== 'on') {
-      icon = 'mdi:solar-power-variant'; accent = '#26a69a';
-      why = `Ballon solaire amont à ${Math.round(a.solar_upstream_temp)} °C, appoint inutile`;
-    } else if (!lead) {
-      icon = 'mdi:check-circle-outline'; accent = '#43a047';
-      why = 'Aucun besoin : seul le surplus quasi gratuit est stocké';
-    } else {
-      const label = { floor: 'Minimum garanti', floor_ahead: 'Anticipation de la nuit', legionella: 'Anti-légionelle', comfort: 'Cible' }[lead.id] || lead.label;
-      if (lead.id === 'floor_ahead') {
-        icon = 'mdi:weather-sunset-down'; accent = '#43a047';
-        why = `${label} : sans appoint, l'eau passerait sous ${Math.round(a.stop_temp)} °C avant le bon soleil`
-          + (a.sun_return ? ` (${when(a.sun_return)})` : '')
-          + ` ; appoint au soleil restant` + (a.sunset ? ` d'ici ${hhmm(a.sunset)}` : '');
-      } else if (lead.id === 'legionella' && a.sun_up === false && a.desired !== 'on') {
-        icon = 'mdi:weather-night'; accent = '#fb8c00';
-        why = `${label} : de jour seulement, reprise au lever du soleil`
-          + (a.legionella_deadline ? ` (échéance ${when(a.legionella_deadline)}, coucher du soleil)` : '');
-      } else if (lead.id === 'legionella' && lead.threshold_w <= 0) {
-        icon = 'mdi:flash'; accent = '#fb8c00';
-        why = `${label} : soleil insuffisant d'ici l'échéance, complément de jour`
-          + (a.legionella_deadline ? ` avant ${when(a.legionella_deadline)}` : '');
-      } else if (lead.threshold_w <= 0) {
-        icon = 'mdi:flash'; accent = '#fb8c00';
-        why = `${label} : plus de meilleur créneau avant l'échéance`;
-      } else {
-        icon = lead.id === 'comfort' ? 'mdi:weather-sunny' : 'mdi:calendar-clock';
-        accent = lead.id === 'comfort' ? '#43a047' : '#fb8c00';
-        const dl = lead.deadline ? new Date(lead.deadline) : null;
-        why = `${label} : ${lead.slot_count} créneau(x)${lead.id === 'legionella' ? ' de jour' : ''} au meilleur soleil d'ici `
-          + (dl ? when(lead.deadline) : 'demain soir');
-      }
+  async _vacationToggle() {
+    const { sw, ret } = this._vacationStates();
+    if (!sw || this._readOnly()) return;
+    const on = sw.state === 'on';
+    if (!on && ret) {
+      const v = this._el.vacDate.value, now = localIso(new Date());
+      if (v && v <= now) { this._el.vacWarn.textContent = 'La date de retour est déjà passée.'; return; }
+      // Date d'abord, interrupteur ensuite : le flow les lit ensemble. Sans date,
+      // une date future oubliée dans l'helper est neutralisée (passée = ignorée).
+      if (v) await this._sendReturn(v);
+      else if (ret.state.slice(0, 16).replace(' ', 'T') > now) await this._sendReturn(now);
     }
+    this._setToggle(this._config.controls.vacation.entity, !on);
+  }
 
-    const pills = [];
-    if (a.reach_for != null) {
-      const up = a.target_temp != null && a.reach_for - a.target_temp > 0.1;
-      pills.push({ icon: 'mdi:thermometer-check', label: 'Cible', value: fmtT(a.reach_for, 0),
-        sub: up ? 'anti-légionelle' : (a.need_kwh > 0 ? `${Number(a.need_kwh).toFixed(1)}${nbsp}kWh` : 'atteinte'),
-        tone: up ? 'up' : 'neutral' });
-    }
-    if (lead) {
-      pills.push({ icon: 'mdi:solar-power', label: 'Seuil',
-        value: lead.threshold_w > 0 ? fmtW(lead.threshold_w) : 'immédiat',
-        sub: `surplus ${fmtW(a.surplus_avg_w ?? 0)}`,
-        tone: a.desired === 'on' ? 'active' : 'neutral' });
-      const first = Array.isArray(a.planned_slots) && a.planned_slots.length ? a.planned_slots[0] : null;
-      pills.push({ icon: 'mdi:clock-outline', label: 'Créneaux',
-        value: first ? `dès ${hhmm(first)}` : '—',
-        sub: lead.grid_kwh > 0.05 ? `${Number(lead.grid_kwh).toFixed(1)}${nbsp}kWh réseau` : 'tout solaire',
-        tone: lead.grid_kwh > 0.05 ? 'down' : 'neutral' });
-    } else {
-      pills.push({ icon: 'mdi:transmission-tower-export', label: 'Stockage',
-        value: fmtW(a.cumulus_load_w * 0.9 || 1080), sub: 'surplus exigé', tone: 'neutral' });
-    }
+  // ---------- Pourquoi ? ----------
 
+  _renderWhy(a) {
     const rows = [];
-    for (const p of plans) {
+    for (const p of (Array.isArray(a.plans) ? a.plans : [])) {
       if (p.id === 'storage') continue;
-      rows.push([`Plan ${p.label.toLowerCase()}`,
-        `${p.threshold_w > 0 ? fmtW(p.threshold_w) : (p.daylight_only ? 'de jour' : 'immédiat')} · ${Number(p.need_kwh || 0).toFixed(1)}${nbsp}kWh`
-        + (p.deadline ? ` · avant ${when(p.deadline)}` : '')]);
+      rows.push([p.label, `${num(p.need_kwh || 0)} kWh`
+        + (p.threshold_w > 0 ? ` dès ${fmtW(p.threshold_w)} de surplus` : p.daylight_only ? ' de jour' : ' immédiat')
+        + (p.deadline ? `, avant ${when(p.deadline)}` : '')]);
     }
-    if (a.base_load_w != null) rows.push(['Consommation de fond', fmtW(a.base_load_w)]);
-    if (a.solcast_bias_today != null) rows.push(['Biais Solcast', `×${Number(a.solcast_bias_today).toFixed(2)} aujourd'hui · ×${Number(a.solcast_bias_long).toFixed(2)} demain`]);
-    if (a.decay_c_per_h != null) rows.push(['Refroidissement', `${Number(a.decay_c_per_h).toFixed(2)} °C/h`]);
+    if (a.shower_aware && a.shower_kwh != null) rows.push(['Une douche', `${num(a.shower_kwh)} kWh`
+      + (a.shower_litres != null ? `, ${num(a.shower_litres, 0)} L à 40 °C` : '')]);
+    if (a.shower_aware && a.showers_per_person != null) rows.push(['Rythme', `${num(a.showers_per_person)} douche/j par personne`]);
+    if (a.shower_aware && a.tank_mean_temp != null) rows.push(['Moyenne du ballon', fmtT(a.tank_mean_temp, 0)]);
     if (a.efficiency != null) rows.push(['Rendement', `${Math.round(a.efficiency * 100)} % (${a.efficiency_source || '?'})`]);
-    if (a.heat_kwh_today != null) rows.push(['Chauffe du jour', `${Number(a.heat_kwh_today).toFixed(1)} kWh`
-      + (a.solar_share_today != null ? ` · ${a.solar_share_today} % solaire` : '')]);
-    if (a.legionella_deadline && a.legionella_due) rows.push(['Échéance légionelle', `${when(a.legionella_deadline)} (coucher du soleil, chauffe de jour)`]);
-    if (a.sun_return) rows.push(['Soleil', (a.sun_up && a.sunset ? `couchant ${hhmm(a.sunset)}` : 'couché')
-      + ` · bon soleil ${when(a.sun_return)}`]);
-    if (a.manual_hold_until) rows.push(['Reprise auto', hhmm(a.manual_hold_until)]);
-    return { icon, why, accent, pills, rows };
+    if (a.decay_c_per_h != null) rows.push(['Refroidissement', `${num(a.decay_c_per_h, 2)} °C/h`]);
+    if (a.base_load_w != null) rows.push(['Consommation de fond', fmtW(a.base_load_w)]);
+    if (a.solcast_bias_today != null) rows.push(['Correction Solcast', `×${num(a.solcast_bias_today, 2)} aujourd'hui, ×${num(a.solcast_bias_long, 2)} demain`]);
+    if (a.day_after_forecast_kwh != null) rows.push(['Soleil après-demain', `${num(a.day_after_forecast_kwh)} kWh`]);
+    const icons = { fired: 'mdi:arrow-right-bold-circle', pass: 'mdi:check', skip: 'mdi:minus' };
+    this._el.panelWhy.innerHTML = `
+      ${a.reason ? `<p class="panel-text">${this._escape(a.reason)}</p>` : ''}
+      <div class="panel-title">Chemin de décision</div>
+      ${this._decisionLadder(a).map(s => `
+        <div class="ladder-row st-${s.status}${s.warn ? ' warn' : ''}">
+          <ha-icon icon="${icons[s.status]}"></ha-icon>
+          <span>${this._escape(s.label)}</span><span class="ladder-note">${this._escape(s.note || '')}</span>
+        </div>`).join('')}
+      <div class="panel-title">Plans et valeurs apprises</div>
+      ${rows.map(([k, v]) => `<div class="detail-row"><span>${this._escape(k)}</span><span>${this._escape(v)}</span></div>`).join('')}`;
   }
 
   /**
@@ -887,6 +991,10 @@ class CumulusSolaireCard extends HTMLElement {
         case 'plan_legionella': return 'legionella-critical';
         case 'plan_floor': return 'floor';
         case 'plan_floor_ahead': return 'floor-ahead';
+        case 'plan_reserve': return 'reserve';
+        case 'plan_return': return 'return';
+        case 'vacation': return 'vacation';
+        case 'house_empty': return 'house-empty';
         case 'plan_comfort': return 'heating';
         case 'plan_storage': return 'storage';
         case 'sensor': return a.desired === 'on' ? 'storage' : 'sensor-error';
@@ -921,430 +1029,6 @@ class CumulusSolaireCard extends HTMLElement {
     if (a.water_temp != null && a.water_temp >= reach) return 'target-reached';
     return 'idle';
   }
-
-  // ---------- Dial ----------
-
-  _renderDial(a) {
-    const cx = 110, cy = 105, r = 78;
-    const T_MIN = 30, T_MAX = 70;
-    const A_MIN = -135, A_MAX = 135;
-    const SWEEP = A_MAX - A_MIN;
-
-    const tToA = (t) => {
-      const c = Math.max(T_MIN, Math.min(T_MAX, t));
-      return A_MIN + ((c - T_MIN) / (T_MAX - T_MIN)) * SWEEP;
-    };
-    const polar = (angleDeg, rad = r) => {
-      const a = (angleDeg - 90) * Math.PI / 180;
-      return { x: cx + rad * Math.cos(a), y: cy + rad * Math.sin(a) };
-    };
-    const arc = (a1, a2, rad = r) => {
-      const s = polar(a1, rad), e = polar(a2, rad);
-      const sweep = a2 - a1;
-      const large = Math.abs(sweep) > 180 ? 1 : 0;
-      const dir = sweep > 0 ? 1 : 0;
-      return `M ${s.x.toFixed(2)} ${s.y.toFixed(2)} A ${rad} ${rad} 0 ${large} ${dir} ${e.x.toFixed(2)} ${e.y.toFixed(2)}`;
-    };
-
-    this._el.dialBg.setAttribute('d', arc(A_MIN, A_MAX));
-
-    const temp = (a.water_temp != null && !isNaN(a.water_temp)) ? Number(a.water_temp) : null;
-    const tA = temp != null ? tToA(temp) : A_MIN;
-    if (temp != null && tA > A_MIN + 0.5) {
-      this._el.dialFill.setAttribute('d', arc(A_MIN, tA));
-    } else {
-      this._el.dialFill.setAttribute('d', '');
-    }
-
-    const ticks = [];
-    if (a.min_temp != null) ticks.push({ v: Number(a.min_temp), color: '#ef5350', big: false });
-    if (a.forcage_threshold != null && a.forcage_threshold !== a.min_temp) {
-      ticks.push({ v: Number(a.forcage_threshold), color: '#fb8c00', big: false });
-    }
-    const reach = a.reach_for ?? a.target_temp;
-    if (reach != null) ticks.push({ v: Number(reach), color: '#43a047', big: true });
-    if (a.stop_temp != null && a.stop_temp !== reach && a.stop_temp !== a.forcage_threshold) {
-      ticks.push({ v: Number(a.stop_temp), color: '#26a69a', big: false });
-    }
-    if (a.legionella_due === true && reach !== 60) {
-      ticks.push({ v: 60, color: '#8e24aa', big: false });
-    }
-
-    while (this._el.dialTicks.firstChild) this._el.dialTicks.removeChild(this._el.dialTicks.firstChild);
-    ticks.forEach(t => {
-      if (t.v == null || isNaN(t.v) || t.v < T_MIN || t.v > T_MAX) return;
-      const ang = tToA(t.v);
-      const pIn  = polar(ang, r - (t.big ? 16 : 12));
-      const pOut = polar(ang, r + (t.big ? 8  : 5));
-      const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-      line.setAttribute('x1', pIn.x.toFixed(2));
-      line.setAttribute('y1', pIn.y.toFixed(2));
-      line.setAttribute('x2', pOut.x.toFixed(2));
-      line.setAttribute('y2', pOut.y.toFixed(2));
-      line.setAttribute('stroke', t.color);
-      line.setAttribute('stroke-width', t.big ? 3.5 : 2.5);
-      line.setAttribute('stroke-linecap', 'round');
-      this._el.dialTicks.appendChild(line);
-    });
-
-    this._el.dialTemp.textContent = (temp != null) ? `${temp.toFixed(1)}°` : '—';
-    if (a.temp_sensor_available === false) {
-      this._el.dialTarget.textContent = 'sonde indisponible';
-    } else if (reach != null) {
-      this._el.dialTarget.textContent = `→ ${Number(reach).toFixed(0)}°C`;
-    } else {
-      this._el.dialTarget.textContent = '';
-    }
-  }
-
-  // ---------- Forecast ----------
-
-  _renderForecast(a) {
-    const fEntity = this._hass?.states?.[this._config.forecast_entity];
-    const W = 400, H = 110;
-    const padTop = 8, padBottom = 18;
-    const usableH = H - padTop - padBottom;
-
-    const dayStart = new Date();
-    dayStart.setHours(0, 0, 0, 0);
-    const dayEndMs = dayStart.getTime() + 24 * 3600 * 1000;
-    const dayMs = dayEndMs - dayStart.getTime();
-
-    const tToX = (t) => Math.max(0, Math.min(W, ((t - dayStart.getTime()) / dayMs) * W));
-
-    const slots = (fEntity?.attributes?.detailedForecast || []);
-    const field = a.forecast_field || 'pv_estimate';
-
-    const points = slots
-      .map(s => ({
-        t: new Date(s.period_start).getTime(),
-        w: Number(s[field] || 0),
-        p10: s.pv_estimate10 != null ? Number(s.pv_estimate10) : null,
-        p90: s.pv_estimate90 != null ? Number(s.pv_estimate90) : null,
-      }))
-      .filter(p => !isNaN(p.t) && p.t >= dayStart.getTime() && p.t < dayEndMs)
-      .sort((p1, p2) => p1.t - p2.t);
-
-    const dataMax = Math.max(
-      0,
-      ...points.map(p => Math.max(p.w, p.p90 != null ? p.p90 : 0)),
-    );
-    const maxW = Math.max(0.5, dataMax);
-    const wToY = (w) => padTop + usableH - (w / maxW) * usableH;
-
-    const screenPts = points.map(p => ({ x: tToX(p.t), y: wToY(p.w) }));
-    const linePath = this._smoothPath(screenPts);
-
-    const hasBand = points.some(p => p.p10 != null && p.p90 != null && p.p90 > p.p10);
-    if (hasBand) {
-      const topPts = points.map(p => ({ x: tToX(p.t), y: wToY(p.p90 != null ? p.p90 : p.w) }));
-      const botPts = points.map(p => ({ x: tToX(p.t), y: wToY(p.p10 != null ? p.p10 : p.w) }));
-      const topPath = this._smoothPath(topPts);
-      const botBack = botPts.slice().reverse()
-        .map(p => `L ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
-      this._el.forecastBand.setAttribute('d', `${topPath} ${botBack} Z`);
-    } else {
-      this._el.forecastBand.setAttribute('d', '');
-    }
-
-    this._el.forecastMax.textContent = dataMax > 0.05 ? `max ${this._fmtKw(dataMax)}` : '';
-
-    if (linePath) {
-      this._el.forecastLine.setAttribute('d', linePath);
-      const baseY = padTop + usableH;
-      const firstX = screenPts[0].x;
-      const lastX  = screenPts[screenPts.length - 1].x;
-      this._el.forecastArea.setAttribute('d',
-        linePath + ` L ${lastX.toFixed(1)} ${baseY.toFixed(1)} L ${firstX.toFixed(1)} ${baseY.toFixed(1)} Z`
-      );
-    } else {
-      this._el.forecastLine.setAttribute('d', '');
-      this._el.forecastArea.setAttribute('d', '');
-    }
-
-    this._drawPlanSlots(this._el.forecastSlots, a, dayStart.getTime(), dayEndMs, tToX, padTop, usableH);
-    if (a.window_start && a.window_end) {
-      const wsX = tToX(new Date(a.window_start).getTime());
-      const weX = tToX(new Date(a.window_end).getTime());
-      this._el.forecastWindow.setAttribute('x', wsX.toFixed(1));
-      this._el.forecastWindow.setAttribute('y', padTop);
-      this._el.forecastWindow.setAttribute('width', Math.max(2, weX - wsX).toFixed(1));
-      this._el.forecastWindow.setAttribute('height', usableH);
-      this._el.forecastWindow.style.opacity = '1';
-    } else {
-      this._el.forecastWindow.style.opacity = '0';
-    }
-
-    const nowX = tToX(Date.now());
-    this._el.forecastNow.setAttribute('x1', nowX.toFixed(1));
-    this._el.forecastNow.setAttribute('x2', nowX.toFixed(1));
-    this._el.forecastNow.setAttribute('y1', padTop);
-    this._el.forecastNow.setAttribute('y2', padTop + usableH);
-
-    while (this._el.forecastTicks.firstChild) this._el.forecastTicks.removeChild(this._el.forecastTicks.firstChild);
-    [6, 9, 12, 15, 18, 21].forEach(h => {
-      const t = new Date(dayStart);
-      t.setHours(h);
-      const x = tToX(t.getTime());
-      const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-      text.setAttribute('x', x.toFixed(1));
-      text.setAttribute('y', H - 4);
-      text.setAttribute('text-anchor', 'middle');
-      text.setAttribute('class', 'forecast-tick');
-      text.textContent = `${h}h`;
-      this._el.forecastTicks.appendChild(text);
-    });
-
-    if (a.solcast_stale === true) {
-      this._el.forecastStale.textContent = `⚠️ ${a.solcast_age_hours ?? '?'}h`;
-    } else {
-      this._el.forecastStale.textContent = '';
-    }
-
-    const parts = [];
-    if (a.today_remaining_kwh != null && a.today_remaining_kwh > 0) {
-      parts.push(`<span>Reste ${Number(a.today_remaining_kwh).toFixed(1)} kWh</span>`);
-    }
-    if (a.tomorrow_forecast_kwh != null) {
-      const kwh = a.tomorrow_forecast_kwh;
-      const p10 = a.tomorrow_p10_kwh;
-      const p90 = a.tomorrow_p90_kwh;
-      let txt = `Demain : ${Number(kwh).toFixed(1)} kWh`;
-      if (p10 != null && p90 != null && p90 > p10) {
-        txt += ` (${Number(p10).toFixed(1)}–${Number(p90).toFixed(1)})`;
-      }
-      parts.push(`<span>${this._escape(txt)}</span>`);
-    }
-    if (a.day_after_forecast_kwh != null) {
-      const p10 = a.day_after_p10_kwh;
-      const p90 = a.day_after_p90_kwh;
-      let txt = `J+2 : ${Number(a.day_after_forecast_kwh).toFixed(1)} kWh`;
-      if (p10 != null && p90 != null && p90 > p10) {
-        txt += ` (${Number(p10).toFixed(1)}–${Number(p90).toFixed(1)})`;
-      }
-      parts.push(`<span>${this._escape(txt)}</span>`);
-    }
-
-    this._el.forecastMeta.innerHTML = parts.join('');
-  }
-
-  _renderForecastTomorrow(a) {
-    const tomorrowEntityId = this._config.forecast_entity_tomorrow;
-    const hide = () => {
-      this._el.forecastTomorrowTitle.style.display = 'none';
-      this._el.forecastTomorrowSvg.style.display = 'none';
-    };
-    if (!tomorrowEntityId) return hide();
-    const fEntity = this._hass?.states?.[tomorrowEntityId];
-    const slots = fEntity?.attributes?.detailedForecast || [];
-    if (!slots.length) return hide();
-
-    const W = 400, H = 80;
-    const padTop = 4, padBottom = 16;
-    const usableH = H - padTop - padBottom;
-
-    const tStart = new Date();
-    tStart.setHours(0, 0, 0, 0);
-    tStart.setDate(tStart.getDate() + 1);
-    const tEnd = tStart.getTime() + 24 * 3600 * 1000;
-    const dayMs = tEnd - tStart.getTime();
-
-    const tToX = (t) => Math.max(0, Math.min(W, ((t - tStart.getTime()) / dayMs) * W));
-    const field = a.forecast_field || 'pv_estimate';
-
-    const points = slots
-      .map(s => ({
-        t: new Date(s.period_start).getTime(),
-        w: Number(s[field] || 0),
-        p10: s.pv_estimate10 != null ? Number(s.pv_estimate10) : null,
-        p90: s.pv_estimate90 != null ? Number(s.pv_estimate90) : null,
-      }))
-      .filter(p => !isNaN(p.t) && p.t >= tStart.getTime() && p.t < tEnd)
-      .sort((p1, p2) => p1.t - p2.t);
-
-    if (!points.length) return hide();
-
-    this._el.forecastTomorrowTitle.style.display = '';
-    this._el.forecastTomorrowSvg.style.display = '';
-
-    const dataMax = Math.max(
-      0,
-      ...points.map(p => Math.max(p.w, p.p90 != null ? p.p90 : 0)),
-    );
-    const maxW = Math.max(0.5, dataMax);
-    const wToY = (w) => padTop + usableH - (w / maxW) * usableH;
-    const screenPts = points.map(p => ({ x: tToX(p.t), y: wToY(p.w) }));
-    const linePath = this._smoothPath(screenPts);
-
-    const hasBand = points.some(p => p.p10 != null && p.p90 != null && p.p90 > p.p10);
-    if (hasBand) {
-      const topPts = points.map(p => ({ x: tToX(p.t), y: wToY(p.p90 != null ? p.p90 : p.w) }));
-      const botPts = points.map(p => ({ x: tToX(p.t), y: wToY(p.p10 != null ? p.p10 : p.w) }));
-      const topPath = this._smoothPath(topPts);
-      const botBack = botPts.slice().reverse()
-        .map(p => `L ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
-      this._el.forecastTomorrowBand.setAttribute('d', `${topPath} ${botBack} Z`);
-    } else {
-      this._el.forecastTomorrowBand.setAttribute('d', '');
-    }
-
-    this._el.forecastTomorrowMax.textContent = dataMax > 0.05 ? `max ${this._fmtKw(dataMax)}` : '';
-    this._drawPlanSlots(this._el.forecastTomorrowSlots, a, tStart.getTime(), tEnd, tToX, padTop, usableH);
-
-    if (linePath) {
-      this._el.forecastTomorrowLine.setAttribute('d', linePath);
-      const baseY = padTop + usableH;
-      const firstX = screenPts[0].x;
-      const lastX  = screenPts[screenPts.length - 1].x;
-      this._el.forecastTomorrowArea.setAttribute('d',
-        linePath + ` L ${lastX.toFixed(1)} ${baseY.toFixed(1)} L ${firstX.toFixed(1)} ${baseY.toFixed(1)} Z`
-      );
-    } else {
-      this._el.forecastTomorrowLine.setAttribute('d', '');
-      this._el.forecastTomorrowArea.setAttribute('d', '');
-    }
-
-    while (this._el.forecastTomorrowTicks.firstChild) {
-      this._el.forecastTomorrowTicks.removeChild(this._el.forecastTomorrowTicks.firstChild);
-    }
-    [6, 9, 12, 15, 18, 21].forEach(h => {
-      const t = new Date(tStart);
-      t.setHours(h);
-      const x = tToX(t.getTime());
-      const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-      text.setAttribute('x', x.toFixed(1));
-      text.setAttribute('y', H - 4);
-      text.setAttribute('text-anchor', 'middle');
-      text.setAttribute('class', 'forecast-tick');
-      text.textContent = `${h}h`;
-      this._el.forecastTomorrowTicks.appendChild(text);
-    });
-  }
-
-  /**
-   * Créneaux retenus par le plan du flow (planned_slots), en bandes vertes sur
-   * la courbe Solcast. Le créneau en cours est plus soutenu.
-   */
-  _drawPlanSlots(g, a, t0, t1, tToX, y, h) {
-    while (g.firstChild) g.removeChild(g.firstChild);
-    const SLOT = 30 * 60 * 1000;
-    const now = Date.now();
-    for (const iso of (Array.isArray(a.planned_slots) ? a.planned_slots : [])) {
-      const t = new Date(iso).getTime();
-      if (isNaN(t) || t + SLOT <= t0 || t >= t1) continue;
-      const x0 = tToX(t), x1 = tToX(t + SLOT);
-      const r = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-      r.setAttribute('x', x0.toFixed(1));
-      r.setAttribute('y', y);
-      r.setAttribute('width', Math.max(1, x1 - x0 - 0.5).toFixed(1));
-      r.setAttribute('height', h);
-      r.setAttribute('class', 'plan-slot' + (now >= t && now < t + SLOT ? ' now' : ''));
-      g.appendChild(r);
-    }
-  }
-
-  _smoothPath(pts) {
-    if (!pts || pts.length === 0) return '';
-    if (pts.length === 1) return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
-    const out = [`M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`];
-    for (let i = 1; i < pts.length; i++) {
-      const p0 = pts[i - 1];
-      const p1 = pts[i];
-      const cx = (p0.x + p1.x) / 2;
-      out.push(`C ${cx.toFixed(1)} ${p0.y.toFixed(1)}, ${cx.toFixed(1)} ${p1.y.toFixed(1)}, ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`);
-    }
-    return out.join(' ');
-  }
-
-  // ---------- Chips ----------
-
-  _renderChips(a) {
-
-    const chips = [
-      {
-        icon: 'mdi:solar-power-variant',
-        color: '#ffb300',
-        value: fmtW(a.solar_power),
-        label: 'Production',
-      },
-      (() => {
-        const ps = Number(a.potential_surplus);
-        const hasPs = ps != null && !isNaN(ps);
-        const aiUseful = (a.anti_injection_useful !== undefined)
-          ? a.anti_injection_useful : a.anti_injection_active;
-        let icon, color, label;
-        if (aiUseful === true) {
-          icon = 'mdi:transmission-tower-export';
-          color = '#43a047';
-          label = 'Anti-injection';
-        } else if (a.anti_injection_active === true) {
-          // Latch active mais rien à absorber (cuve pleine / thermostat coupé)
-          icon = 'mdi:transmission-tower-export';
-          color = '#9e9e9e';
-          label = 'Surplus (saturé)';
-        } else if (hasPs && ps > 20) {
-          icon = 'mdi:transmission-tower-export';
-          color = '#fb8c00';
-          label = 'Surplus';
-        } else if (hasPs && ps < -20) {
-          icon = 'mdi:transmission-tower-import';
-          color = '#e53935';
-          label = 'Import';
-        } else {
-          icon = 'mdi:transmission-tower';
-          color = '#9e9e9e';
-          label = 'Surplus';
-        }
-        return {
-          icon,
-          color,
-          value: fmtW(a.potential_surplus, true),
-          label,
-        };
-      })(),
-      {
-        icon: a.legionella_critical ? 'mdi:bacteria'
-            : a.legionella_due      ? 'mdi:bacteria-outline'
-                                    : 'mdi:shield-check-outline',
-        color: a.legionella_critical ? '#e53935'
-             : a.legionella_due      ? '#fb8c00'
-                                     : '#43a047',
-        value: (a.days_since_high_temp != null) ? `${a.days_since_high_temp} j` : '—',
-        label: 'Sans 60 °C',
-      },
-      // Cumulus solaire amont — affiché seulement si la sonde existe
-      ...(a.solar_upstream_temp != null ? [{
-        icon: a.solar_covers_target ? 'mdi:solar-power-variant' : 'mdi:water-thermometer-outline',
-        color: a.solar_covers_target ? '#26a69a' : '#1e88e5',
-        value: fmtT(a.solar_upstream_temp),
-        label: 'Solaire amont',
-      }] : []),
-      ...(a.solar_share_today != null ? [{
-        icon: 'mdi:white-balance-sunny',
-        color: a.solar_share_today >= 80 ? '#43a047' : a.solar_share_today >= 50 ? '#fb8c00' : '#e53935',
-        value: `${a.solar_share_today}${nbsp}%`,
-        label: `Solaire · ${Number(a.heat_kwh_today || 0).toFixed(1)}${nbsp}kWh`,
-      }] : []),
-      ...(a.thermostat_tripped === true ? [{
-        icon: 'mdi:thermostat-box',
-        color: '#757575',
-        value: 'coupé',
-        label: 'Thermostat',
-      }] : []),
-    ];
-
-    this._el.chips.innerHTML = chips.map(c => `
-      <div class="chip" style="--chip-color: ${c.color};">
-        <ha-icon icon="${c.icon}"></ha-icon>
-        <div class="chip-text">
-          <div class="v">${this._escape(c.value)}</div>
-          <div class="l">${this._escape(c.label)}</div>
-        </div>
-      </div>
-    `).join('');
-  }
-
-  // ---------- Settings ----------
 
   _renderSettings(autoAttrs) {
     if (this._config.show_settings === false) return;
@@ -1405,9 +1089,11 @@ class CumulusSolaireCard extends HTMLElement {
       const row = info.input.closest('.setting-row');
       if (!so) {
         row.classList.add('missing');
+        if (info.ctrl.optional) row.style.display = 'none';
         continue;
       }
       row.classList.remove('missing');
+      row.style.display = '';
       info.input.checked = (so.state === 'on');
     }
   }
@@ -1426,10 +1112,8 @@ class CumulusSolaireCard extends HTMLElement {
     const unit = so?.attributes?.unit_of_measurement || '';
     const step = parseFloat(slider.step) || 1;
     const digits = step >= 1 ? 0 : (step >= 0.1 ? 1 : 2);
-    return `${v.toFixed(digits)}${unit ? nbsp + unit : ''}`;
+    return `${num(v, digits)}${unit ? nbsp + unit : ''}`;
   }
-
-  // ---------- Verrou ----------
 
   // Lecture seule imposée : option admin_only et utilisateur non administrateur.
   // Garde-fou d'interface uniquement, les droits réels restent ceux de HA.
@@ -1523,7 +1207,7 @@ class CumulusSolaireCard extends HTMLElement {
       return;
     }
     this._armRelock();
-    if (checked) { this._setToggle(ctrl.entity, true); return; }
+    if (checked || ctrl !== this._config.controls.enabled) { this._setToggle(ctrl.entity, checked); return; }
     // Couper l'automatisation : confirmation, l'interrupteur reste allumé d'ici là
     const info = Object.values(this._toggles || {}).find((t) => t.ctrl === ctrl);
     if (info) info.input.checked = true;
@@ -1543,7 +1227,6 @@ class CumulusSolaireCard extends HTMLElement {
     const so = ctrl && this._hass.states[ctrl.entity];
     const show = this._config.hero_switch !== false && !!so;
     this._el.heroSwitchWrap.style.display = show ? '' : 'none';
-    this._el.hero.classList.toggle('with-switch', show);
     if (!show) return;
     this._el.heroSwitch.checked = so.state === 'on';
     this._el.heroSwitch.disabled = this._readOnly();
@@ -1582,11 +1265,12 @@ class CumulusSolaireCard extends HTMLElement {
   }
 
   _fmtKw(kw) {
-    return kw >= 1 ? `${kw.toFixed(1)} kW` : `${Math.round(kw * 1000)} W`;
+    return kw >= 1 ? `${num(kw)} kW` : `${Math.round(kw * 1000)} W`;
   }
 
   // ---------- CSS ----------
 
+  // Largeur : requêtes de conteneur, la carte occupant souvent une colonne.
   _css() {
     return `
       :host {
@@ -1594,595 +1278,185 @@ class CumulusSolaireCard extends HTMLElement {
         --csc-text: var(--primary-text-color);
         --csc-text-2: var(--secondary-text-color);
         --csc-divider: var(--divider-color, rgba(127,127,127,0.18));
+        --csc-soft: color-mix(in srgb, var(--csc-text) 6%, transparent);
+        --csc-sun: #c98500;
+        --csc-heat: #199e70;
+        --csc-good: #2e9e4f;
+        --csc-warn: #e07b00;
+        --csc-bad: #e53935;
       }
-      ha-card {
-        padding: 0;
-        overflow: hidden;
-      }
+      ha-card { container-type: inline-size; overflow: hidden; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+      ha-icon { display: inline-flex; }
+      button { font: inherit; color: inherit; cursor: pointer; }
+      button:focus-visible, .timeline:focus-visible, input:focus-visible { outline: 2px solid var(--csc-accent); outline-offset: 2px; }
 
-      /* Accent bar */
-      .accent {
-        position: relative;
-        height: 4px;
-        background: var(--csc-accent);
-        transition: background 0.4s ease;
-        overflow: hidden;
-      }
-      .accent.active::after {
-        content: '';
-        position: absolute;
-        top: 0; left: -40%;
-        width: 40%; height: 100%;
-        background: linear-gradient(90deg,
-          rgba(255,255,255,0) 0%,
-          rgba(255,255,255,0.5) 50%,
-          rgba(255,255,255,0) 100%);
-        animation: csc-shimmer 2.4s linear infinite;
-      }
-      @keyframes csc-shimmer {
-        0%   { left: -40%; }
-        100% { left: 100%; }
-      }
+      /* État */
+      .header { display: flex; align-items: center; gap: 12px; cursor: pointer; }
+      .header.alert { margin: -6px; padding: 6px; border-radius: 12px; background: color-mix(in srgb, var(--csc-bad) 12%, transparent); }
+      .state-icon { flex: none; width: 42px; height: 42px; border-radius: 50%; display: grid; place-items: center;
+        color: var(--csc-accent); background: color-mix(in srgb, var(--csc-accent) 16%, transparent); }
+      .state-icon ha-icon { --mdc-icon-size: 24px; }
+      .state-icon.active { animation: csc-pulse 2.2s ease-in-out infinite; }
+      @keyframes csc-pulse { 50% { transform: scale(1.07); } }
+      .state-text { flex: 1; min-width: 0; }
+      .state-title { font-size: 1.08rem; font-weight: 600; line-height: 1.25; }
+      .state-why { font-size: 0.84rem; color: var(--csc-text-2); line-height: 1.35; margin-top: 2px; }
+      .hero-confirm:empty { display: none; }
 
-      /* Hero */
-      .hero {
-        display: grid;
-        grid-template-columns: 56px 1fr;
-        gap: 14px;
-        align-items: center;
-        padding: 14px 18px 8px 18px;
-        cursor: pointer;
-      }
-      .hero-icon {
-        width: 48px;
-        height: 48px;
-        border-radius: 50%;
-        display: grid;
-        place-items: center;
-        transition: background 0.4s ease, color 0.4s ease, box-shadow 0.4s ease;
-      }
-      .hero-icon ha-icon {
-        --mdc-icon-size: 28px;
-      }
-      .hero-icon.active {
-        animation: csc-pulse 2.2s ease-in-out infinite;
-        box-shadow: 0 0 18px -4px var(--csc-accent);
-      }
-      @keyframes csc-pulse {
-        0%, 100% { transform: scale(1); }
-        50%      { transform: scale(1.06); }
-      }
-      .hero-text { min-width: 0; }
-      .hero.with-switch { grid-template-columns: 56px 1fr auto; }
-      .hero-switch input:disabled ~ .switch-track { opacity: 0.5; cursor: not-allowed; }
-      .hero-confirm { padding: 0 18px; }
-      .hero-confirm .confirm { margin: 4px 0 6px 0; }
+      /* Ballon + réserve */
+      .now { display: grid; grid-template-columns: 118px 1fr; gap: 18px; align-items: center; cursor: pointer; }
+      .tank { width: 100%; display: block; }
+      .tank-shell { fill: none; stroke: color-mix(in srgb, var(--csc-text) 35%, transparent); stroke-width: 3; }
+      .tank-pipe { fill: none; stroke: color-mix(in srgb, var(--csc-text) 35%, transparent); stroke-width: 6; stroke-linecap: round; }
+      .tank rect { transition: y 0.6s ease, height 0.6s ease, fill 0.6s ease; }
+      .tank-temp { font-size: 34px; font-weight: 700; fill: #fff; }
+      .tank-sub, .tank-cold-label { font-size: 12.5px; font-weight: 500; fill: #fff; }
+      .coil { fill: none; stroke: rgba(255,255,255,0.45); stroke-width: 3.5; stroke-linecap: round; }
+      .bubbles { fill: rgba(255,255,255,0.75); display: none; }
+      .tank.heating .coil { stroke: #ffd54f; animation: csc-glow 1.6s ease-in-out infinite; }
+      .tank.heating .bubbles { display: inline; }
+      .tank.heating .bubbles circle { animation: csc-rise 2.4s linear infinite; }
+      .tank.heating .bubbles circle:nth-child(2) { animation-delay: 0.9s; }
+      .tank.heating .bubbles circle:nth-child(3) { animation-delay: 1.6s; }
+      @keyframes csc-glow { 50% { stroke: #ff8f00; } }
+      @keyframes csc-rise { 0% { transform: translateY(0); opacity: 0; } 20% { opacity: 1; } 100% { transform: translateY(-48px); opacity: 0; } }
 
-      /* Confirmation */
-      .toggle-row { flex-wrap: wrap; }
-      .confirm {
-        flex-basis: 100%;
-        display: flex;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 6px 8px;
-        padding: 8px 10px;
-        border-radius: 10px;
-        background: color-mix(in srgb, #e53935 12%, transparent);
-        font-size: 0.78rem;
-        color: var(--csc-text);
-      }
-      .confirm-l { flex: 1 1 160px; line-height: 1.3; }
-      .confirm-btn {
-        font-family: inherit;
-        font-size: 0.76rem;
-        cursor: pointer;
-        padding: 4px 10px;
-        border-radius: 12px;
-        border: 1px solid var(--csc-divider);
-        background: transparent;
-        color: var(--csc-text);
-      }
-      .confirm-btn.ok { background: #e53935; border-color: #e53935; color: #fff; }
-      .hero-title {
-        font-size: 1.05rem;
-        font-weight: 600;
-        color: var(--csc-text);
-        line-height: 1.25;
-      }
-      .hero-reason {
-        font-size: 0.82rem;
-        color: var(--csc-text-2);
-        line-height: 1.35;
-        margin-top: 2px;
-        display: -webkit-box;
-        -webkit-line-clamp: 2;
-        -webkit-box-orient: vertical;
-        overflow: hidden;
-      }
+      .supply { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+      .supply-label { font-size: 0.84rem; color: var(--csc-text-2); }
+      .supply-value { font-size: 2.7rem; font-weight: 700; line-height: 1; margin-top: -2px; }
+      .supply-unit { font-size: 1.15rem; font-weight: 600; }
+      .heads { display: flex; flex-wrap: wrap; gap: 4px; }
+      .head { position: relative; width: 26px; height: 26px; color: color-mix(in srgb, var(--csc-text) 22%, transparent); }
+      .head ha-icon { --mdc-icon-size: 26px; width: 26px; height: 26px; }
+      .head-fill { position: absolute; left: 0; top: 0; overflow: hidden; color: #d9480f; white-space: nowrap; }
+      .verdict { display: flex; gap: 6px; align-items: flex-start; font-size: 0.88rem; font-weight: 500; line-height: 1.35; }
+      .verdict ha-icon { --mdc-icon-size: 18px; flex: none; color: var(--csc-text-2); }
+      .verdict.good ha-icon { color: var(--csc-good); }
+      .verdict.warn ha-icon { color: var(--csc-warn); }
+      .verdict.bad  ha-icon { color: var(--csc-bad); }
+      .supply-foot { display: flex; flex-wrap: wrap; gap: 2px 12px; font-size: 0.78rem; color: var(--csc-text-2); }
+      .supply-foot span { display: inline-flex; align-items: center; gap: 4px; }
+      .supply-foot ha-icon { --mdc-icon-size: 15px; }
 
-      /* Strategy strip */
-      .strategy {
-        --strat-accent: var(--csc-accent);
-        padding: 2px 18px 10px 18px;
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-      }
-      .strategy-why {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-size: 0.82rem;
-        color: var(--csc-text);
-        padding: 6px 10px;
-        border-radius: 10px;
-        background: color-mix(in srgb, var(--strat-accent) 12%, transparent);
-        border-left: 3px solid var(--strat-accent);
-      }
-      @supports not (background: color-mix(in srgb, red, blue)) {
-        .strategy-why { background: var(--csc-divider); }
-      }
-      .strategy-why ha-icon {
-        --mdc-icon-size: 18px;
-        color: var(--strat-accent);
-        flex-shrink: 0;
-      }
-      .strategy-why #strategyWhyText {
-        flex: 1;
-        min-width: 0;
-        line-height: 1.3;
-      }
-      .strategy-info {
-        all: unset;
-        width: 24px;
-        height: 24px;
-        display: grid;
-        place-items: center;
-        border-radius: 50%;
-        cursor: pointer;
-        color: var(--csc-text-2);
-        transition: background 0.2s ease, color 0.2s ease;
-        flex-shrink: 0;
-      }
-      .strategy-info ha-icon { --mdc-icon-size: 16px; }
-      .strategy-info:hover {
-        background: color-mix(in srgb, var(--csc-text-2) 14%, transparent);
-        color: var(--csc-text);
-      }
-      .strategy.expanded .strategy-info {
-        color: var(--strat-accent);
-      }
-      .strategy-pills {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
-        gap: 8px;
-      }
-      .strat-pill {
-        display: grid;
-        grid-template-columns: auto 1fr;
-        gap: 8px;
-        align-items: center;
-        padding: 6px 10px;
-        border-radius: 10px;
-        background: color-mix(in srgb, var(--csc-text-2) 8%, transparent);
-        min-width: 0;
-      }
-      @supports not (background: color-mix(in srgb, red, blue)) {
-        .strat-pill { background: var(--csc-divider); }
-      }
-      .strat-pill ha-icon {
-        --mdc-icon-size: 18px;
-        color: var(--csc-text-2);
-      }
-      .strat-pill.tone-up    ha-icon { color: #fb8c00; }
-      .strat-pill.tone-down  ha-icon { color: #1e88e5; }
-      .strat-pill.tone-active ha-icon { color: var(--strat-accent); }
-      .strat-pill-text { min-width: 0; line-height: 1.15; }
-      .strat-pill-l {
-        font-size: 0.62rem;
-        color: var(--csc-text-2);
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
-      }
-      .strat-pill-v {
-        font-size: 0.92rem;
-        font-weight: 700;
-        color: var(--csc-text);
-        font-variant-numeric: tabular-nums;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-      .strat-pill-s {
-        font-size: 0.68rem;
-        color: var(--csc-text-2);
-        margin-top: 1px;
-        line-height: 1.2;
-        word-break: break-word;
-      }
-      .strategy-detail {
-        display: none;
-        grid-template-columns: repeat(2, 1fr);
-        gap: 4px 14px;
-        padding: 8px 10px;
-        border-radius: 10px;
-        background: color-mix(in srgb, var(--csc-text-2) 6%, transparent);
-        font-size: 0.75rem;
-      }
-      @supports not (background: color-mix(in srgb, red, blue)) {
-        .strategy-detail { background: var(--csc-divider); }
-      }
-      @media (max-width: 520px) {
-        .strategy-detail { grid-template-columns: 1fr; }
-      }
-      .strategy.expanded .strategy-detail { display: grid; }
+      .frozen { opacity: 0.4; filter: grayscale(1); }
 
-      /* Decision ladder */
-      .ladder {
-        grid-column: 1 / -1;
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-        padding-bottom: 8px;
-        margin-bottom: 4px;
-        border-bottom: 1px solid var(--csc-divider);
-      }
-      .ladder-title {
-        font-size: 0.62rem;
-        color: var(--csc-text-2);
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
-        margin-bottom: 4px;
-      }
-      .ladder-row {
-        display: grid;
-        grid-template-columns: 18px auto 1fr;
-        gap: 8px;
-        align-items: center;
-        font-size: 0.74rem;
-        color: var(--csc-text-2);
-        padding: 2px 0;
-      }
+      /* Prochaine chauffe */
+      .next { display: flex; flex-direction: column; gap: 8px; padding-top: 14px; border-top: 1px solid var(--csc-divider); }
+      .next-head { display: flex; gap: 8px; align-items: flex-start; line-height: 1.35; }
+      .next-head ha-icon { --mdc-icon-size: 20px; flex: none; color: var(--csc-text-2); }
+      .next-title { font-weight: 600; font-size: 0.95rem; }
+      .next-sub { display: block; font-size: 0.84rem; color: var(--csc-text-2); }
+      .timeline { position: relative; touch-action: pan-y; border-radius: 6px; }
+      .timeline svg { display: block; width: 100%; }
+      .sun-area { fill: var(--csc-sun); opacity: 0.2; }
+      .sun-line { fill: none; stroke: var(--csc-sun); stroke-width: 2; stroke-linejoin: round; }
+      .base, .day { stroke: var(--csc-divider); stroke-width: 1; }
+      .lane { fill: var(--csc-soft); }
+      .heat { fill: var(--csc-heat); }
+      .nowline { stroke: var(--csc-text); stroke-width: 2; }
+      .cross { stroke: var(--csc-text-2); stroke-width: 1; }
+      .day-label, .hour, .empty { font-size: 11px; fill: var(--csc-text-2); }
+      .tip { display: none; position: absolute; top: -8px; padding: 3px 8px; border-radius: 6px; font-size: 0.76rem; white-space: nowrap;
+        pointer-events: none; color: var(--card-background-color, #fff); background: var(--csc-text); }
+      .legend { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 0.74rem; color: var(--csc-text-2); }
+      .legend span { display: inline-flex; align-items: center; gap: 5px; }
+      .key { width: 12px; height: 8px; border-radius: 3px; }
+      .key.sun { background: color-mix(in srgb, var(--csc-sun) 25%, transparent); border-top: 2px solid var(--csc-sun); border-radius: 0; }
+      .key.heat { background: var(--csc-heat); }
+      .stale { color: var(--csc-bad); margin-left: auto; }
+
+      /* Tuiles */
+      .tiles { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; cursor: pointer; }
+      @container (min-width: 620px) { .tiles { grid-template-columns: repeat(4, 1fr); } .now { grid-template-columns: 150px 1fr; gap: 28px; } }
+      .tile { background: var(--csc-soft); border-radius: 12px; padding: 10px 12px; min-width: 0; }
+      .tile-label { display: flex; align-items: center; gap: 5px; font-size: 0.76rem; color: var(--csc-text-2); }
+      .tile-label ha-icon { --mdc-icon-size: 16px; }
+      .tile.good ha-icon { color: var(--csc-good); }
+      .tile.warn ha-icon { color: var(--csc-warn); }
+      .tile.bad  ha-icon { color: var(--csc-bad); }
+      .tile-value { font-size: 1.15rem; font-weight: 700; margin-top: 2px; }
+      .tile-sub { font-size: 0.76rem; color: var(--csc-text-2); line-height: 1.3; }
+      .meter { height: 6px; border-radius: 3px; overflow: hidden; margin: 5px 0 4px; background: color-mix(in srgb, var(--csc-text) 18%, transparent); }
+      .meter span { display: block; height: 100%; border-radius: 3px; background: var(--csc-sun); }
+
+      /* Actions et panneaux */
+      @container (max-width: 330px) { .action ha-icon { display: none; } }
+      .actions { display: flex; gap: 8px; }
+      .action { flex: 1; min-width: 0; min-height: 40px; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 6px;
+        font-size: 0.82rem; font-weight: 500; border: 1px solid var(--csc-divider); border-radius: 12px; background: transparent; }
+      .action ha-icon { --mdc-icon-size: 18px; }
+      .action[aria-expanded="true"] { background: var(--csc-soft); border-color: var(--csc-text-2); }
+      .action.on { color: #fff; background: #00796b; border-color: #00796b; }
+      .panel { display: none; }
+      .panel.open { display: block; }
+      .panel-text { margin: 0 0 10px; font-size: 0.84rem; line-height: 1.45; color: var(--csc-text-2); }
+      .panel-text.warn { color: var(--csc-bad); margin: 10px 0 0; }
+      .panel-text:empty { display: none; }
+      .panel-title { font-size: 0.8rem; font-weight: 600; margin: 10px 0 4px; }
+      .vac-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+      .vac-date { flex: 1 1 190px; font-size: 0.82rem; }
+      .soft { color: var(--csc-text-2); }
+      .vac-date input { display: block; box-sizing: border-box; width: 100%; min-height: 40px; margin-top: 4px; padding: 6px 10px; font: inherit;
+        color: var(--csc-text); background: var(--csc-soft); border: 1px solid var(--csc-divider); border-radius: 10px; color-scheme: light dark; }
+      .btn { min-height: 40px; padding: 6px 14px; font-size: 0.84rem; font-weight: 500; border: 1px solid var(--csc-divider); border-radius: 10px; background: transparent; }
+      .btn.primary { color: #fff; background: #00796b; border-color: #00796b; }
+      .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+      .ladder-row { display: grid; grid-template-columns: 18px auto 1fr; gap: 8px; align-items: center; padding: 2px 0; font-size: 0.78rem; color: var(--csc-text-2); }
       .ladder-row ha-icon { --mdc-icon-size: 14px; }
-      .ladder-row.st-pass ha-icon { color: #43a047; }
-      .ladder-row.st-fired {
-        color: var(--csc-text);
-        font-weight: 600;
-      }
-      .ladder-row.st-fired ha-icon { color: var(--strat-accent); }
-      .ladder-row.st-skip { opacity: 0.45; }
-      .ladder-row.warn .ladder-note { color: #e53935; }
-      .ladder-note {
-        text-align: right;
-        font-variant-numeric: tabular-nums;
-        min-width: 0;
-        overflow-wrap: anywhere;
-      }
+      .ladder-row.st-pass ha-icon { color: var(--csc-good); }
+      .ladder-row.st-fired { color: var(--csc-text); font-weight: 600; }
+      .ladder-row.st-fired ha-icon { color: var(--csc-accent); }
+      .ladder-row.st-skip { opacity: 0.5; }
+      .ladder-row.warn .ladder-note { color: var(--csc-bad); }
+      .ladder-note { text-align: right; min-width: 0; overflow-wrap: anywhere; }
+      .detail-row { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; font-size: 0.78rem; color: var(--csc-text-2); }
+      .detail-row span:last-child { color: var(--csc-text); text-align: right; }
 
-      .strat-detail-row {
-        display: flex;
-        justify-content: space-between;
-        gap: 8px;
-        color: var(--csc-text-2);
-      }
-      .strat-detail-row span:last-child {
-        color: var(--csc-text);
-        font-weight: 600;
-        font-variant-numeric: tabular-nums;
-      }
-
-      /* Main */
-      .main {
-        display: grid;
-        grid-template-columns: 200px 1fr;
-        gap: 18px;
-        padding: 6px 18px 8px 18px;
-        align-items: center;
-        cursor: pointer;
-      }
-      @media (max-width: 520px) {
-        .main { grid-template-columns: 1fr; }
-        .dial { max-width: 220px; margin: 0 auto; }
-      }
-      .dial svg { display: block; width: 100%; height: auto; }
-      #dialBg   { fill: none; stroke: var(--csc-divider); stroke-width: 14; stroke-linecap: round; }
-      #dialFill { fill: none; stroke: url(#csc-fill-grad); stroke-width: 14; stroke-linecap: round; }
-      #dialTemp { font-size: 38px; font-weight: 700; fill: var(--csc-text); font-variant-numeric: tabular-nums; }
-      #dialTarget { font-size: 13px; fill: var(--csc-text-2); font-weight: 500; }
-      #dialUnit { font-size: 10px; fill: var(--csc-text-2); text-transform: uppercase; letter-spacing: 0.08em; }
-
-      /* Forecast */
-      .forecast { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-      .forecast-title {
-        display: flex; justify-content: space-between; align-items: baseline;
-        font-size: 0.72rem; color: var(--csc-text-2);
-        text-transform: uppercase; letter-spacing: 0.06em;
-      }
-      .forecast-title-right {
-        display: inline-flex;
-        align-items: baseline;
-        gap: 10px;
-      }
-      .forecast-max {
-        color: var(--csc-text-2);
-        font-weight: 600;
-        text-transform: none;
-        letter-spacing: 0;
-        font-variant-numeric: tabular-nums;
-        white-space: nowrap;
-      }
-      .forecast-title > span:first-child { min-width: 0; }
-      .forecast-stale { color: #e53935; font-weight: 600; }
-      .forecast svg { width: 100%; height: 110px; overflow: visible; }
-      #forecastWindow { fill: rgba(76,175,80,0.20); transition: opacity 0.4s ease; }
-      .plan-slot { fill: rgba(76,175,80,0.22); }
-      .plan-slot.now { fill: rgba(76,175,80,0.40); }
-      #forecastBand   { fill: rgba(255,193,7,0.18); stroke: none; }
-      #forecastArea   { fill: url(#csc-area-grad); stroke: none; }
-      #forecastLine   { fill: none; stroke: #FFC107; stroke-width: 1.5; }
-      #forecastNow    { stroke: var(--csc-accent); stroke-width: 2; stroke-dasharray: 3 3; opacity: 0.85; }
-      .forecast-title-tomorrow { margin-top: 4px; opacity: 0.85; }
-      #forecastTomorrowSvg { height: 80px; }
-      #forecastTomorrowBand { fill: rgba(144,164,174,0.22); stroke: none; }
-      #forecastTomorrowArea { fill: url(#csc-area-grad-tomorrow); stroke: none; }
-      #forecastTomorrowLine { fill: none; stroke: #90A4AE; stroke-width: 1.3; stroke-dasharray: 4 2; }
-      .forecast-tick  { font-size: 9px; fill: var(--csc-text-2); }
-      .forecast-meta {
-        font-size: 0.74rem; color: var(--csc-text-2);
-        display: flex; gap: 14px; flex-wrap: wrap; min-height: 1em;
-      }
-
-      /* Chips */
-      .chips {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-        gap: 8px;
-        padding: 6px 18px 12px 18px;
-        cursor: pointer;
-      }
-      .chip {
-        display: grid;
-        grid-template-columns: auto 1fr;
-        gap: 10px;
-        align-items: center;
-        padding: 8px 12px;
-        border-radius: 12px;
-        background:
-          linear-gradient(135deg,
-            color-mix(in srgb, var(--chip-color) 18%, transparent),
-            color-mix(in srgb, var(--chip-color)  6%, transparent));
-        transition: background 0.3s ease;
-      }
-      @supports not (background: color-mix(in srgb, red, blue)) {
-        .chip { background: var(--csc-divider); }
-      }
-      .chip ha-icon { --mdc-icon-size: 20px; color: var(--chip-color); }
-      .chip-text { min-width: 0; }
-      .chip .v { font-size: 0.95rem; font-weight: 700; color: var(--csc-text); font-variant-numeric: tabular-nums; line-height: 1.1; white-space: nowrap; }
-      .chip .l { font-size: 0.68rem; color: var(--csc-text-2); text-transform: uppercase; letter-spacing: 0.05em; margin-top: 1px; }
-
-      /* Settings */
-      .settings { border-top: 1px solid var(--csc-divider); }
-      .settings-toggle {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        padding: 10px 18px;
-        cursor: pointer;
-        user-select: none;
-        transition: background 0.2s;
-      }
-      .settings-toggle:hover {
-        background: color-mix(in srgb, var(--csc-text-2) 6%, transparent);
-      }
-      .settings-toggle-label {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-size: 0.85rem;
-        font-weight: 500;
-        color: var(--csc-text-2);
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
-      }
-      .settings-toggle-label ha-icon { --mdc-icon-size: 18px; }
-      .chevron {
-        --mdc-icon-size: 22px;
-        color: var(--csc-text-2);
-        transition: transform 0.3s ease;
-      }
-      .settings-toggle.expanded .chevron { transform: rotate(180deg); }
-
-      .settings-content {
-        max-height: 0;
-        overflow: hidden;
-        transition: max-height 0.4s ease, padding 0.3s ease;
-        padding: 0 18px;
-      }
-      .settings-content.expanded {
-        max-height: 900px;
-        padding: 4px 18px 16px 18px;
-      }
-
-      .setting-row {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-        padding: 10px 0;
-      }
-      .setting-row + .setting-row {
-        border-top: 1px solid var(--csc-divider);
-      }
+      /* Réglages */
+      .setting-row { display: flex; flex-direction: column; gap: 6px; padding: 10px 0; }
+      .setting-row + .setting-row { border-top: 1px solid var(--csc-divider); }
       .setting-row.missing { opacity: 0.4; pointer-events: none; }
-
-      .toggle-row {
-        flex-direction: row;
-        align-items: center;
-        justify-content: space-between;
-      }
-      .setting-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: baseline;
-        gap: 12px;
-      }
-      .setting-label {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-size: 0.9rem;
-        color: var(--csc-text);
-        font-weight: 500;
-      }
-      .setting-label ha-icon {
-        --mdc-icon-size: 18px;
-        color: var(--csc-text-2);
-      }
-      .setting-value {
-        display: flex;
-        align-items: baseline;
-        gap: 8px;
-        font-variant-numeric: tabular-nums;
-      }
-      .setting-value-main {
-        font-size: 0.95rem;
-        font-weight: 700;
-        color: var(--csc-accent);
-        white-space: nowrap;
-      }
-      .setting-value-sub {
-        font-size: 0.75rem;
-        color: var(--csc-text-2);
-        white-space: nowrap;
-      }
-      .setting-value-sub:empty { display: none; }
-      .setting-desc {
-        font-size: 0.72rem;
-        color: var(--csc-text-2);
-        line-height: 1.3;
-        margin-top: -2px;
-      }
-
-      /* Slider */
-      .slider {
-        -webkit-appearance: none;
-        appearance: none;
-        width: 100%;
-        height: 6px;
-        margin: 4px 0;
-        border-radius: 3px;
-        background: var(--csc-divider);
-        background-image: linear-gradient(var(--csc-accent), var(--csc-accent));
-        background-size: var(--fill-pct, 0%) 100%;
-        background-repeat: no-repeat;
-        outline: none;
-        cursor: pointer;
-        transition: background-color 0.3s ease;
-      }
-      .slider::-webkit-slider-thumb {
-        -webkit-appearance: none;
-        appearance: none;
-        width: 18px;
-        height: 18px;
-        border-radius: 50%;
-        background: var(--csc-accent);
-        cursor: pointer;
-        box-shadow: 0 2px 6px rgba(0,0,0,0.25);
-        transition: transform 0.15s ease, box-shadow 0.15s ease;
-      }
-      .slider::-webkit-slider-thumb:hover {
-        transform: scale(1.15);
-        box-shadow: 0 3px 10px rgba(0,0,0,0.35);
-      }
-      .slider::-webkit-slider-thumb:active {
-        transform: scale(1.25);
-      }
-      .slider::-moz-range-thumb {
-        width: 18px;
-        height: 18px;
-        border-radius: 50%;
-        background: var(--csc-accent);
-        cursor: pointer;
-        border: none;
-        box-shadow: 0 2px 6px rgba(0,0,0,0.25);
-        transition: transform 0.15s ease;
-      }
-      .slider::-moz-range-thumb:hover { transform: scale(1.15); }
-      .slider::-moz-range-thumb:active { transform: scale(1.25); }
-
-      /* Switch */
-      .switch {
-        position: relative;
-        width: 44px;
-        height: 24px;
-        flex-shrink: 0;
-      }
-      .switch input {
-        opacity: 0;
-        width: 0;
-        height: 0;
-      }
-      .switch-track {
-        position: absolute;
-        inset: 0;
-        background: var(--csc-divider);
-        border-radius: 12px;
-        cursor: pointer;
-        transition: background 0.25s ease;
-      }
-      .switch-thumb {
-        position: absolute;
-        top: 2px;
-        left: 2px;
-        width: 20px;
-        height: 20px;
-        background: white;
-        border-radius: 50%;
-        box-shadow: 0 1px 3px rgba(0,0,0,0.35);
-        transition: transform 0.25s ease;
-      }
-      .switch input:checked ~ .switch-track {
-        background: var(--csc-accent);
-      }
-      .switch input:checked ~ .switch-track .switch-thumb {
-        transform: translateX(20px);
-      }
-
-      /* Verrou */
-      .lock-row {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        padding: 6px 0 4px 0;
-        font-size: 0.78rem;
-        color: var(--csc-text-2);
-      }
+      .toggle-row { flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+      .setting-header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+      .setting-label { display: flex; align-items: center; gap: 8px; font-size: 0.9rem; font-weight: 500; }
+      .setting-label ha-icon { --mdc-icon-size: 18px; color: var(--csc-text-2); }
+      .setting-value { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; }
+      .setting-value-main { font-size: 0.95rem; font-weight: 700; }
+      .setting-value-sub { font-size: 0.75rem; color: var(--csc-text-2); }
+      .setting-desc { font-size: 0.76rem; color: var(--csc-text-2); line-height: 1.35; margin-top: -2px; }
+      .slider { -webkit-appearance: none; appearance: none; width: 100%; height: 6px; margin: 6px 0; border-radius: 3px; outline-offset: 6px; cursor: pointer;
+        background: linear-gradient(var(--csc-accent), var(--csc-accent)) no-repeat 0 / var(--fill-pct, 0%) 100%, var(--csc-divider); }
+      .slider::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 20px; height: 20px; border-radius: 50%; background: var(--csc-accent); box-shadow: 0 1px 4px rgba(0,0,0,0.3); }
+      .slider::-moz-range-thumb { width: 20px; height: 20px; border: none; border-radius: 50%; background: var(--csc-accent); box-shadow: 0 1px 4px rgba(0,0,0,0.3); }
+      .switch { position: relative; width: 44px; height: 24px; flex: none; }
+      .switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; }
+      .switch-track { position: absolute; inset: 0; border-radius: 12px; cursor: pointer; background: color-mix(in srgb, var(--csc-text) 25%, transparent); transition: background 0.25s ease; }
+      .switch-thumb { position: absolute; top: 2px; left: 2px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.35); transition: transform 0.25s ease; }
+      .switch input:checked ~ .switch-track { background: var(--csc-good); }
+      .switch input:checked ~ .switch-track .switch-thumb { transform: translateX(20px); }
+      .switch input:focus-visible ~ .switch-track { outline: 2px solid var(--csc-accent); outline-offset: 2px; }
+      .switch input:disabled ~ .switch-track { opacity: 0.5; cursor: not-allowed; }
+      .confirm { flex-basis: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 8px 10px; border-radius: 10px; font-size: 0.82rem;
+        background: color-mix(in srgb, var(--csc-bad) 12%, transparent); }
+      .confirm-l { flex: 1 1 160px; line-height: 1.3; }
+      .confirm-btn, .lock-btn { font-size: 0.8rem; padding: 6px 12px; border-radius: 10px; border: 1px solid var(--csc-divider); background: transparent; }
+      .confirm-btn.ok { background: var(--csc-bad); border-color: var(--csc-bad); color: #fff; }
+      .lock-row { display: flex; align-items: center; gap: 8px; padding-bottom: 4px; font-size: 0.8rem; color: var(--csc-text-2); }
       .lock-row ha-icon { --mdc-icon-size: 17px; flex: none; }
-      .lock-row.open ha-icon { color: var(--csc-accent); }
       .lock-l { flex: 1; min-width: 0; line-height: 1.3; }
-      .lock-btn {
-        flex: none;
-        font-family: inherit;
-        font-size: 0.76rem;
-        cursor: pointer;
-        padding: 4px 10px;
-        border-radius: 12px;
-        color: var(--csc-text);
-        border: 1px solid var(--csc-divider);
-        background: transparent;
-      }
-      .lock-row:not(.open) .lock-btn { border-color: var(--csc-accent); color: var(--csc-accent); }
+      .lock-btn { flex: none; color: var(--csc-text); }
       .settings-content.locked .setting-row:not(.missing) { opacity: 0.55; }
-      .settings-content.locked .slider,
-      .settings-content.locked .slider::-webkit-slider-thumb,
-      .settings-content.locked .switch-track { cursor: not-allowed; }
+      .settings-content.locked .slider, .settings-content.locked .switch-track { cursor: not-allowed; }
+
+      @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
     `;
   }
 }
 
 const CONTROL_LABELS = {
   enabled:         'Automatisation (interrupteur)',
+  vacation:        'Mode vacances (interrupteur)',
+  vacation_return: 'Retour de vacances (date et heure)',
   target:          'Température cible',
   min:             'Température minimum',
   efficiency:      'Rendement',
@@ -2249,6 +1523,7 @@ class CumulusSolaireCardEditor extends HTMLElement {
       const def = DEFAULT_CONTROLS[key];
       const domain = def.type === 'toggle'
         ? ['input_boolean', 'switch']
+        : def.type === 'datetime' ? ['input_datetime']
         : ['input_number', 'number'];
       return {
         name: `ctrl_${key}`,
@@ -2441,7 +1716,7 @@ window.customCards = window.customCards || [];
 window.customCards.push({
   type: 'cumulus-solaire-card',
   name: 'Cumulus Solaire',
-  description: "Carte tableau de bord pour l'automatisation cumulus solaire (Node-RED v5)",
+  description: "Carte tableau de bord pour l'automatisation cumulus solaire (Node-RED)",
   preview: false,
   documentationURL: 'https://github.com/LightD31/hacs-water',
 });

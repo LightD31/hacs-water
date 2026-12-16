@@ -4,7 +4,7 @@
 //   3. Interrupteur illisible            → aucune commande
 //   4. Sonde du ballon HS                → stockage gratuit seulement
 //   5. Anti-légionelle échue             → chauffe immédiate
-//   6. Plans (minimum, légionelle, confort, stockage)
+//   6. Plans (minimum, réserve de douches, légionelle, retour de vacances, confort, stockage)
 //                                         → chauffe si le surplus lissé atteint
 //                                           le seuil d'un des plans
 //   7. Anti court-cycle du relais        → état maintenu le temps du minimum
@@ -156,6 +156,8 @@ if (!decided) {
             const states = {
                 floor: 'Chauffage (minimum garanti)',
                 floor_ahead: 'Chauffage (anticipation de la nuit)',
+                reserve: 'Chauffage (réserve de douches)',
+                return: 'Chauffage (retour de vacances)',
                 legionella: 'Chauffage (anti-légionelle)',
                 comfort: 'Chauffage (solaire)',
                 storage: 'Chauffage (stockage gratuit)'
@@ -168,7 +170,16 @@ if (!decided) {
     if (!decided) {
         // Rien à faire maintenant : expliquer ce qu'on attend
         const pending = msg.plans.filter(p => p.id !== 'storage');
-        if (pending.length === 0) {
+        if (pending.length === 0 && msg.vacationActive) {
+            const back = msg.vacationReturnAt
+                ? 'eau chaude prête pour le ' + new Date(msg.vacationReturnAt).toLocaleString('fr-FR',
+                    { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+                : 'sans date de retour, reprise à la première arrivée';
+            decide('off', 'Vacances', 'Mode vacances : stockage gratuit seulement, ' + back, 'vacation');
+        } else if (pending.length === 0 && msg.houseEmpty && !msg.solarCoversTarget) {
+            decide('off', 'Maison vide (économie)',
+                'Personne à la maison et aucune douche depuis 24 h : stockage gratuit seulement', 'house_empty');
+        } else if (pending.length === 0) {
             const why = msg.solarCoversTarget
                 ? 'Ballon solaire amont à ' + msg.solarTankTemp + ' °C, appoint inutile'
                 : 'Eau à ' + msg.temp + ' °C, cible ' + msg.target + ' °C atteinte';
@@ -198,7 +209,7 @@ if (msg.enabled && !msg.manualHoldActive && msg.switchAvailable && msg.desired !
 }
 
 // Verrou posé par une chauffe à seuil nul, levé dès qu'elle n'est plus en tête
-const zp = msg.desired === 'on' && /^plan_(floor|legionella)$/.test(msg.rule)
+const zp = msg.desired === 'on' && /^plan_(floor|reserve|legionella|return)$/.test(msg.rule)
     && (msg.plans.find(p => 'plan_' + p.id === msg.rule) || {}).threshold <= 0;
 setF('zeroPlanLatch', zp ? msg.rule.slice(5) : null);
 

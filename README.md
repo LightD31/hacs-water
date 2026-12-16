@@ -60,6 +60,8 @@ Solcast de 30 min restants avant elle, en prenant d'abord ceux au plus fort
 |---|---|---|---|
 | **Minimum garanti** | `min_temp` + 2 °C | moment où le refroidissement appris atteindrait `min_temp` | prévision pessimiste (p10) ; réseau accepté si aucun créneau ne suffit |
 | **Anticipation de la nuit** | `min_temp` + `FLOOR_MARGIN` au retour du bon soleil demain | coucher du soleil | soleil levé seulement : si l'eau doit passer sous le filet pendant la nuit, le manque est pris sur le bon soleil restant (surplus ≥ 50 % du tirage), jamais au réseau |
+| **Réserve de douches** | douches attendues d'ici le bon soleil | coucher du soleil | seulement si le ballon ne les couvre pas, même sans marge ; réseau accepté, il coûte le même prix avant la douche qu'après |
+| **Retour de vacances** | `target_temp`, ou 61 °C si le dernier 60 °C date de plus de 7 jours | date de retour | [mode vacances](#occupation-maison-vide-et-vacances) ; meilleur soleil d'ici le retour, réseau en complément |
 | **Anti-légionelle** | 61 °C | coucher du soleil du 10e jour sans 60 °C (cycle dû dès le 7e) | **créneaux de jour seulement**, au meilleur soleil d'ici l'échéance ; échue, chauffe immédiate |
 | **Cible de confort** | `target_temp` | fin de la prévision (demain soir) | **au soleil seulement** : créneaux d'au moins 15 % de part solaire |
 | **Stockage gratuit** | — | — | surplus ≥ 90 % du tirage, sans plafond logiciel (le thermostat coupe) |
@@ -86,10 +88,51 @@ besoin restant fond. Anti court-cycle du relais : 5 min allumé, 3 min éteint.
 | Consommation de fond, **heure par heure** | maison − cumulus − clim | ≈ 1 h d'observation par case (quelques jours) |
 | **Biais Solcast** | production mesurée / prévue sur le créneau courant | 45 min pour aujourd'hui, ≈ 3 jours de soleil pour demain |
 | **Refroidissement** du ballon (pertes + puisages) | °C perdus par heure sans chauffe | ≈ 2 jours |
-| **Rendement** de chauffe | °C gagnés × volume / kWh consommés, par session | remplace `input_number.cumulus_efficiency` après 3 sessions |
+| **Rendement** de chauffe | °C gagnés × volume / kWh consommés, une fois le ballon homogène (par session entière sans capteur de douches) | remplace `input_number.cumulus_efficiency` après 3 sessions |
+| **Eau par douche** (L à 40 °C) | écart entre le bilan du ballon et la sonde, quand elle se remet à monter | 30 % par recalage |
+| **Douches par personne et par jour** | douches vues / personnes à la maison | ≈ 14 jours |
 
 Le surplus comparé aux seuils est lissé sur 3 min : un nuage ou une bouilloire
 ne déclenchent rien, sans les 5 min d'hystérésis d'avant.
+
+### Douches : ce que la sonde ne voit pas
+
+La résistance et l'arrivée d'eau froide sont en bas du ballon. Après une douche,
+la sonde ne bouge presque pas ; elle chute d'un coup quand le front froid
+l'atteint, deux ou trois douches plus tard. Le besoin calculé sur la sonde seule
+était donc trop faible après plusieurs douches, et trop fort sans aucune.
+
+L'**humidité de la salle de bain** (`SHOWER_HUMIDITY_SENSOR`) comble ce trou :
+une hausse d'au moins `SHOWER_RISE` points (4) en moins de 20 min est une douche
+(au-delà de 20 min de montée, elle compte jusqu'à double). Le flow tient alors
+le bilan du ballon, **température moyenne** (`tank_mean_temp`) = + chauffe
+− refroidissement − douches, recalé sur la sonde dès qu'elle monte pendant une
+chauffe. Tous les besoins partent de cette moyenne, et `showers_left` dit
+combien de douches restent en réserve.
+
+Capteur absent ou muet depuis plus de 6 h : le flow raisonne sur la sonde seule,
+comme avant. Les autres puisages (cuisine) ne sont pas vus ; ils se retrouvent
+en moyenne dans l'eau apprise par douche.
+
+### Occupation, maison vide et vacances
+
+- **Personnes à la maison** (`OCCUPANCY_ENTITY`, par défaut `zone.home`, qui
+  compte les personnes suivies) × rythme appris = douches attendues. Une arrivée
+  compte aussitôt, un départ après 2 h (téléphones en veille). L'anticipation de
+  la nuit garde de quoi les couvrir, plus une.
+- **Maison vide** : personne de suivi et aucune douche depuis
+  `EMPTY_HOUSE_HOURS` (24 h, `0` pour désactiver) → ni confort ni minimum
+  garanti, seuls le stockage gratuit et l'anti-légionelle restent. Une arrivée
+  ou une douche relance tout. Jamais sans capteur d'humidité.
+- **Mode vacances** : deux helpers à créer, `input_boolean.mode_vacances` et
+  `input_datetime.retour_vacances` (date et heure, facultatif).
+  - Il vaut **dès l'activation** : à allumer en partant, pas la veille.
+  - Seul le stockage gratuit chauffe ; l'anti-légionelle attend le retour.
+  - Avec une date, le ballon est prêt pour cette heure. Une date antérieure à
+    l'activation est ignorée.
+  - Sans date, la chauffe reprend à la première arrivée : compter plusieurs
+    heures avant une eau chaude, et un cycle à 60 °C s'il est échu.
+  - Il cesse d'agir au retour ; une notification rappelle de l'éteindre.
 
 ### Échelle de décision
 
@@ -99,7 +142,8 @@ ne déclenchent rien, sans les 5 min d'hystérésis d'avant.
 4. Sonde du ballon HS → stockage gratuit seulement, notification après 2 h.
 5. Anti-légionelle échue → chauffe immédiate (thermostat qui coupe avant
    60 °C : notification).
-6. Plans : minimum, anti-légionelle, confort, stockage — le premier satisfait
+6. Plans : minimum, anticipation de la nuit, réserve de douches,
+   anti-légionelle, retour de vacances, confort, stockage — le premier satisfait
    allume.
 7. Anti court-cycle du relais.
 
@@ -126,6 +170,11 @@ légionelle et le stockage gratuit restent actifs.
 | `SOLAR_SENSOR` / `GRID_SENSOR` / `HOUSE_SENSOR` | `sensor.pince_amperemetrique_power_a` / `_b` / `_ab` |
 | `CLIM_SENSOR` | `sensor.clim_automation` (absent : 0 W récupérable) |
 | `SUN_ENTITY` | `sun.sun` (absent : jour = production Solcast non nulle, coucher supposé à 19 h) |
+| `SHOWER_HUMIDITY_SENSOR` | `sensor.timmerflotte_2_humidite` (absent : sonde seule, comme avant) |
+| `SHOWER_RISE` (points d'humidité en 20 min qui signent une douche) | `4` |
+| `OCCUPANCY_ENTITY` (nombre de personnes à la maison) | `zone.home` |
+| `EMPTY_HOUSE_HOURS` (maison vide, `0` : jamais) | `24` |
+| `VACATION_SWITCH` / `VACATION_RETURN` | `input_boolean.mode_vacances` / `input_datetime.retour_vacances` |
 
 Helpers : `input_boolean.cumulus_automation_enabled`,
 `input_number.cumulus_target_temp`, `input_number.cumulus_min_temp`,
@@ -141,30 +190,42 @@ ne sont plus lus et peuvent être supprimés.
 chaque besoin), `lead_plan`, `lead_threshold_w`, `planned_slots` (créneaux du
 besoin qui mène), `surplus_avg_w`, `base_profile` (24 valeurs),
 `solcast_bias_today` / `_long`, `decay_c_per_h`, `efficiency` /
-`efficiency_source`, `heat_kwh_today`, `solar_share_today`,
+`efficiency_source`, `heat_kwh_today`, `solar_share_today`, `tank_mean_temp`,
+`showers_today`, `showers_left`, `showers_expected`, `shower_kwh`,
+`people_home`, `house_empty`, `vacation_active`, `vacation_return`,
 `legionella_deadline`, plus les températures, cibles et mesures habituelles.
 
 Notifications : sonde HS (≥ 2 h), anti-légionelle bloquée par le thermostat,
-Solcast inexploitable (≥ 12 h).
+Solcast inexploitable (≥ 12 h), mode vacances resté allumé après le retour.
 
 ## Carte cumulus
 
-- **Hero** : icône et titre selon la règle décisive du flow (désactivé, pause
-  manuelle, légionelle, minimum garanti, chauffe solaire, stockage gratuit,
-  attente du soleil, solaire amont, cible atteinte…). Pulsation pendant une
-  chauffe.
-- **Bande stratégie** : le besoin qui mène, son seuil, la part réseau prévue et
-  l'heure du premier créneau ; dépliée, le chemin de décision du flow puis le
-  détail de chaque plan et des valeurs apprises.
-- **Cadran 270°** de la température de l'eau, repères `min_temp`, `stop_temp`,
-  `reach_for` et 60 °C quand l'anti-légionelle est due.
-- **Courbe Solcast** du jour et de demain, **créneaux retenus par le plan** en
-  bandes vertes (le créneau en cours plus soutenu), curseur « maintenant ».
-- **Pastilles** : production, surplus, jours depuis le dernier 60 °C, ballon
-  solaire amont, **part solaire de la chauffe du jour**, thermostat coupé.
+La carte répond à trois questions, de haut en bas :
+
+- **Que se passe-t-il ?** L'état du flow et une phrase d'explication.
+  L'en-tête passe en rouge en cas de panne ; si le flow ne publie plus, le reste
+  de la carte est grisé.
+- **Assez d'eau chaude ?** Le ballon dessiné, eau chaude en haut, eau froide
+  entrée par le bas, résistance allumée pendant une chauffe. À côté, les
+  **douches en réserve** face à celles attendues d'ici le prochain bon soleil :
+  un pommeau par douche, gris pour ce qui manque. Sans
+  [capteur d'humidité](#douches--ce-que-la-sonde-ne-voit-pas), la température et
+  sa position par rapport à la cible et au minimum.
+- **Quand chauffe-t-il ?** La prochaine plage et sa part de réseau, puis une
+  frise de maintenant à demain soir : soleil prévu et chauffes prévues (toucher
+  ou survoler pour le détail). Demain exige `forecast_entity_tomorrow`.
+
+Suivent quatre tuiles (chauffe du jour et part solaire, échange avec le réseau,
+anti-légionelle, ballon solaire amont) et trois boutons :
+
+- **Vacances** : date de retour facultative, puis « Je pars ». Visible si
+  `input_boolean.mode_vacances` existe ; `controls.vacation: false` le masque.
+  Hors du verrou des réglages, puisqu'il faut déjà deux gestes.
+- **Pourquoi ?** : chemin de décision du flow, plans et valeurs apprises.
+- **Réglages** : voir [plus bas](#panneau-réglages).
 
 La carte reste compatible avec l'ancien flow : en l'absence de `rule`, elle
-reprend l'affichage par fenêtre et seuils fixes.
+affiche la raison publiée et la fenêtre de chauffe.
 
 ## Import dans Node-RED
 
@@ -333,7 +394,7 @@ Notifications : plus aucune température de pièce (≥ 2 h), unité injoignable
 cumulus l'est pour son propre sensor. Les deux cartes partagent les mêmes
 composants : en-tête avec interrupteur d'automatisation, chemin de décision,
 tuiles, panneau de réglages, curseurs et verrou ; seule la partie centrale
-(budget et pièces ici, cadran et courbe solaire pour le cumulus) diffère.
+(budget et pièces ici, ballon et prochaine chauffe pour le cumulus) diffère.
 
 - **Hero** : état et raison, icône et couleur selon le routeur — désactivée →
   ralenti (eau chaude prioritaire, ou surplus en baisse) → rafraîchissement /
@@ -589,11 +650,13 @@ Champ Solcast affiché (`pv_estimate`, `pv_estimate10`, `pv_estimate90`) aligné
 
 ### Panneau réglages
 
-Panneau « Réglages » (icône ⚙ en bas de la carte, repliable) : cinq contrôles, chacun pilotant un helper HA :
+Bouton « Réglages » en bas de la carte. Contrôles et helpers HA pilotés :
 
 | Clé `controls` | Type | Helper par défaut | Notes |
 |---|---|---|---|
 | `enabled` | toggle | `input_boolean.cumulus_automation_enabled` | Activation/désactivation de l'automatisation entière |
+| `vacation` | toggle | `input_boolean.mode_vacances` | [Mode vacances](#occupation-maison-vide-et-vacances). Dans le panneau « Vacances », masqué en l'absence de l'helper. |
+| `vacation_return` | date et heure | `input_datetime.retour_vacances` | Retour, facultatif. Dans le panneau « Vacances ». |
 | `target` | slider | `input_number.cumulus_target_temp` | Cible de confort (°C), atteinte au soleil |
 | `min` | slider | `input_number.cumulus_min_temp` | Minimum garanti (°C), réseau accepté pour le tenir |
 | `efficiency` | slider | `input_number.cumulus_efficiency` | Rendement de départ, rendement appris en sous-titre |
@@ -680,6 +743,10 @@ Palette cohérente pour toutes les couleurs d'état :
 | 🦠 Anti-légionelle | Rouge `#e53935` | règle `legionella_overdue` ou `plan_legionella` |
 | 🛡️ Minimum garanti | Orange `#fb8c00` | règle `plan_floor` |
 | 🌇 Anticipation de la nuit | Vert `#43a047` | règle `plan_floor_ahead` |
+| 🚿 Réserve de douches | Orange `#fb8c00` | règle `plan_reserve` |
+| 🏠 Préparation du retour | Vert `#43a047` | règle `plan_return` |
+| 🏖️ Mode vacances | Turquoise `#26a69a` | règle `vacation` |
+| 🚪 Maison vide | Gris `#757575` | règle `house_empty` |
 | ⏳ Sonde en attente | Orange `#fb8c00` | règle `sensor_grace` (sonde absente depuis moins de 5 min, état maintenu) |
 | 💧 Chauffe solaire | Vert `#43a047` | règle `plan_comfort` |
 | ⚡ Stockage gratuit | Vert foncé `#2e7d32` | règle `plan_storage` |
@@ -690,17 +757,17 @@ Palette cohérente pour toutes les couleurs d'état :
 | ✅ Cible atteinte | Bleu `#1e88e5` | règle `idle` |
 | 🤖 Désactivée | Gris `#9e9e9e` | `enabled = false` |
 
-Pulsation de l'icône et shimmer de la barre d'accent pendant une chauffe (minimum, légionelle, solaire, stockage).
+Couleur de l'icône d'état, qui pulse pendant une chauffe (minimum, légionelle, solaire, stockage).
 
 ## Interaction
 
-Tap sur la carte → pop-up « more-info » de `sensor.cumulus_automation` (tous les attributs visibles).
+Tap sur l'état, le ballon ou les tuiles → pop-up « more-info » de `sensor.cumulus_automation` (tous les attributs visibles).
 
 ## Compatibilité
 
-- Home Assistant 2023.1+
+- Home Assistant 2023.1+, navigateur gérant les requêtes de conteneur CSS (2023)
 - Aucune dépendance externe (`ha-icon` fourni par HA)
-- Responsive : empilement vertical dial + courbe sous 520 px
+- Mise en page selon la largeur de la carte, vérifiée de 320 à 760 px
 
 ## Licence
 
