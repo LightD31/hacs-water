@@ -54,5 +54,19 @@ if (msg.solcastStale && (msg.solcastAgeHours == null || msg.solcastAgeHours >= 1
     }
 }
 
+// 4. Retour constaté, mode vacances resté allumé : il ne fait plus rien, mais
+//    ne servira pas au prochain départ s'il n'est pas éteint d'abord.
+if (msg.vacationOn && msg.vacationBackAt && now - msg.vacationBackAt > 2 * 3600 * 1000) {
+    if (getF('notifVacationBack') !== msg.vacationBackAt) {
+        setF('notifVacationBack', msg.vacationBackAt);
+        out.push({ payload: {
+            notification_id: 'cumulus_vacances',
+            title: 'Cumulus : mode vacances à éteindre',
+            message: 'Retour constaté ou date de retour passée : la chauffe normale a repris. '
+                + 'Le mode vacances est encore allumé, à éteindre avant le prochain départ.'
+        }});
+    }
+}
+
 if (out.length === 0) return null;
 return [out];

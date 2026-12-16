@@ -4,7 +4,36 @@ Modifications notables de ce dépôt, listées ci-dessous.
 
 ## [Unreleased]
 
-Corrections tirées de l'historique HA du 22 au 29 novembre 2026.
+Corrections tirées de l'historique HA du 22 au 29 novembre 2026, puis prise en
+compte des douches, de l'occupation et des vacances.
+
+### Flow cumulus — douches
+
+- **Douches détectées par l'humidité de la salle de bain** (nouveau nœud
+  « Douches & occupation », `SHOWER_HUMIDITY_SENSOR`, `SHOWER_RISE`). La sonde du
+  ballon ne les voit pas : elle perd ≈ 0,2 °C, puis 8 °C d'un coup quand le front
+  froid l'atteint. L'eau est ainsi passée à 40 °C à la sonde pour un minimum
+  réglé à 46 °C, et le besoin calculé était la moitié de l'énergie consommée.
+- **Bilan du ballon** : température moyenne suivie par chauffe, refroidissement et
+  douches, recalée sur la sonde quand elle monte. Tous les besoins en partent.
+- **Rendement mesuré ballon homogène** : l'ancien (0,49) mélangeait le
+  réchauffage du fond après les douches ; le rejeu d'une semaine donne 0,77.
+- **Réserve de douches** (plan `reserve`) et anticipation de la nuit selon les
+  douches attendues.
+- Sans capteur d'humidité, comportement inchangé.
+
+### Flow cumulus — occupation et vacances
+
+- **Nombre de personnes à la maison** (`OCCUPANCY_ENTITY`, `zone.home`) : douches
+  attendues = personnes × rythme appris. Départ compté après 2 h.
+- **Maison vide** depuis 24 h (`EMPTY_HOUSE_HOURS`) : plus de chauffe au réseau
+  pour le confort ni le minimum.
+- **Mode vacances** : `input_boolean.mode_vacances` et
+  `input_datetime.retour_vacances`. Stockage gratuit seulement, ballon prêt (61 °C
+  si l'eau a stagné plus de 7 jours) pour l'heure du retour.
+- Simulation : ballon stratifié en 20 couches, scénarios 29 à 38. Sur dix jours
+  simulés à trois douches par jour, douche la plus froide de 46 à 51 °C et
+  plus de chauffe de nuit.
 
 ### Flow cumulus — apprentissage
 
@@ -28,6 +57,9 @@ Corrections tirées de l'historique HA du 22 au 29 novembre 2026.
 
 ### Carte cumulus
 
+- États **Réserve de douches**, **Préparation du retour**, **Mode vacances** et
+  **Maison vide** ; douches du jour, douches en réserve et personnes à la maison
+  dans le détail ; interrupteur **Mode vacances** dans les réglages.
 - **État « Flow muet »** quand le sensor affiché n'a pas été publié depuis plus
   de 10 min. Du 16 au 26 novembre, après un ré-import, Node-RED publiait dans un
   doublon (`sensor.cumulus_automation_2`) : la carte, restée sur l'entité

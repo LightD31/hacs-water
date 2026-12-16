@@ -27,7 +27,7 @@ function flowOf(file, pipeline, extra) {
     return { ENV, F, pipeline, extra };
 }
 const CU = flowOf('flows.json',
-    ['Lire capteurs', 'Apprentissage', 'Planifier', 'Décider', 'Action & historique'],
+    ['Lire capteurs', 'Douches & occupation', 'Apprentissage', 'Planifier', 'Décider', 'Action & historique'],
     ['Build sensor payload']);
 const CL = flowOf('flows-clim.json',
     ['Lire capteurs & unités', 'Détect. pilotage manuel', 'Bilan & apprentissage',
@@ -140,7 +140,7 @@ function simulate(o) {
         phys();
         // --- Flow cumulus ---
         let m = { payload: NOW };
-        for (const s of CU.pipeline.slice(0, 4)) m = CU.F[s](m, cuCtx);
+        for (const s of CU.pipeline.slice(0, 5)) m = CU.F[s](m, cuCtx);
         const [cmd, sum] = CU.F['Action & historique'](m, cuCtx);
         if (cmd) { st[CU.ENV.CUMULUS_SWITCH].state = cmd.action === 'turn_on' ? 'on' : 'off'; stats.cuSwitches++; }
         st['sensor.cumulus_automation'] = { state: sum.state,

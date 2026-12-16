@@ -40,6 +40,10 @@ const MODES = {
   'heating':             { color: '#43a047', icon: 'mdi:water-boiler',              title: 'Chauffe au solaire',        active: true  },
   'floor':               { color: '#fb8c00', icon: 'mdi:shield-alert-outline',      title: 'Minimum garanti',           active: true  },
   'floor-ahead':         { color: '#43a047', icon: 'mdi:weather-sunset-down',       title: 'Anticipation de la nuit',   active: true  },
+  'reserve':             { color: '#fb8c00', icon: 'mdi:shower-head',               title: 'Réserve de douches',        active: true  },
+  'return':              { color: '#43a047', icon: 'mdi:home-import-outline',       title: 'Préparation du retour',     active: true  },
+  'vacation':            { color: '#26a69a', icon: 'mdi:beach',                     title: 'Mode vacances',             active: false },
+  'house-empty':         { color: '#757575', icon: 'mdi:home-off-outline',          title: 'Maison vide',               active: false },
   'sensor-grace':        { color: '#fb8c00', icon: 'mdi:thermometer-alert',         title: 'Sonde en attente, état maintenu', active: false },
   'storage':             { color: '#2e7d32', icon: 'mdi:transmission-tower-export', title: 'Stockage gratuit',          active: true  },
   'waiting':             { color: '#1e88e5', icon: 'mdi:weather-sunny-alert',       title: 'Attente du soleil',         active: false },
@@ -50,6 +54,8 @@ const MODES = {
 
 const DEFAULT_CONTROLS = {
   enabled:         { entity: 'input_boolean.cumulus_automation_enabled', label: 'Automatisation',     type: 'toggle' },
+  vacation:        { entity: 'input_boolean.mode_vacances',              label: 'Mode vacances',      type: 'toggle', icon: 'mdi:beach',
+                     optional: true },
   target:          { entity: 'input_number.cumulus_target_temp',         label: 'Cible',              type: 'slider', icon: 'mdi:thermometer-check',
                      desc: "Atteinte au soleil seulement, sur les meilleurs créneaux d'ici demain soir" },
   min:             { entity: 'input_number.cumulus_min_temp',            label: 'Minimum',            type: 'slider', icon: 'mdi:thermometer-low',
@@ -62,7 +68,7 @@ const DEFAULT_CONTROLS = {
                      desc: "Capacité thermique du ballon, base du calcul d'énergie à fournir" },
 };
 
-const CONTROL_ORDER = ['enabled', 'target', 'min', 'efficiency', 'tank'];
+const CONTROL_ORDER = ['enabled', 'vacation', 'target', 'min', 'efficiency', 'tank'];
 
 // Formats communs avec la carte clim : « 1 600 W », « 20.0 °C »
 const nbsp = '\u202f';   // espace fine insécable, comme la carte clim
@@ -384,7 +390,7 @@ class CumulusSolaireCard extends HTMLElement {
         row.className = 'setting-row toggle-row';
         row.innerHTML = `
           <div class="setting-label">
-            <ha-icon icon="mdi:robot"></ha-icon>
+            <ha-icon icon="${ctrl.icon || 'mdi:robot'}"></ha-icon>
             <span>${this._escape(ctrl.label)}</span>
           </div>
           <label class="switch">
@@ -698,11 +704,12 @@ class CumulusSolaireCard extends HTMLElement {
       const d = new Date(iso);
       return `${String(d.getHours()).padStart(2, '0')}h${String(d.getMinutes()).padStart(2, '0')}`;
     };
-    // « 17h27 », « demain 10h00 », « mer. 17h27 »
+    // « 17h27 », « demain 10h00 », « mer. 17h27 », « 3 janv. 17h27 »
     const when = (iso) => {
       const d = new Date(iso), t = new Date();
       const days = Math.round((new Date(d.toDateString()) - new Date(t.toDateString())) / 86400000);
-      const day = days === 0 ? '' : days === 1 ? 'demain ' : d.toLocaleDateString('fr-FR', { weekday: 'short' }) + ' ';
+      const day = days === 0 ? '' : days === 1 ? 'demain '
+        : d.toLocaleDateString('fr-FR', Math.abs(days) > 6 ? { day: 'numeric', month: 'short' } : { weekday: 'short' }) + ' ';
       return day + hhmm(iso);
     };
     const plans = Array.isArray(a.plans) ? a.plans : [];
@@ -726,12 +733,29 @@ class CumulusSolaireCard extends HTMLElement {
     } else if (a.solar_covers_target === true && a.desired !== 'on') {
       icon = 'mdi:solar-power-variant'; accent = '#26a69a';
       why = `Ballon solaire amont à ${Math.round(a.solar_upstream_temp)} °C, appoint inutile`;
+    } else if (!lead && a.vacation_active) {
+      icon = 'mdi:beach'; accent = '#26a69a';
+      why = a.vacation_return ? `Mode vacances : stockage gratuit seulement, eau chaude prête pour ${when(a.vacation_return)}`
+        : 'Mode vacances : stockage gratuit seulement, reprise à la première arrivée';
+    } else if (!lead && a.house_empty) {
+      icon = 'mdi:home-off-outline'; accent = '#757575';
+      why = 'Maison vide depuis plus de 24 h : stockage gratuit seulement';
     } else if (!lead) {
       icon = 'mdi:check-circle-outline'; accent = '#43a047';
       why = 'Aucun besoin : seul le surplus quasi gratuit est stocké';
     } else {
-      const label = { floor: 'Minimum garanti', floor_ahead: 'Anticipation de la nuit', legionella: 'Anti-légionelle', comfort: 'Cible' }[lead.id] || lead.label;
-      if (lead.id === 'floor_ahead') {
+      const label = { floor: 'Minimum garanti', reserve: 'Réserve de douches', return: 'Retour de vacances', floor_ahead: 'Anticipation de la nuit', legionella: 'Anti-légionelle', comfort: 'Cible' }[lead.id] || lead.label;
+      if (lead.id === 'floor_ahead' && lead.for_showers) {
+        icon = 'mdi:shower-head'; accent = '#43a047';
+        why = `${label} : ${a.showers_left} douche(s) en réserve pour ${a.showers_expected} attendue(s)`
+          + (a.sun_return ? ` avant le bon soleil (${when(a.sun_return)})` : '') + `, appoint au soleil restant`;
+      } else if (lead.id === 'reserve') {
+        icon = 'mdi:shower-head'; accent = '#fb8c00';
+        why = `${label} : ${a.showers_left} en réserve pour ${a.showers_expected} attendue(s) d'ici le bon soleil, chauffe avant le soir`;
+      } else if (lead.id === 'return') {
+        icon = 'mdi:home-import-outline'; accent = '#43a047';
+        why = `${label} : eau chaude pour ${when(a.vacation_return || lead.deadline)}`;
+      } else if (lead.id === 'floor_ahead') {
         icon = 'mdi:weather-sunset-down'; accent = '#43a047';
         why = `${label} : sans appoint, l'eau passerait sous ${Math.round(a.stop_temp)} °C avant le bon soleil`
           + (a.sun_return ? ` (${when(a.sun_return)})` : '')
@@ -788,6 +812,15 @@ class CumulusSolaireCard extends HTMLElement {
     if (a.base_load_w != null) rows.push(['Consommation de fond', fmtW(a.base_load_w)]);
     if (a.solcast_bias_today != null) rows.push(['Biais Solcast', `×${Number(a.solcast_bias_today).toFixed(2)} aujourd'hui · ×${Number(a.solcast_bias_long).toFixed(2)} demain`]);
     if (a.decay_c_per_h != null) rows.push(['Refroidissement', `${Number(a.decay_c_per_h).toFixed(2)} °C/h`]);
+    if (a.shower_aware) {
+      if (a.showers_left != null) rows.push(['Douches en réserve', `${Number(a.showers_left).toFixed(1)}`
+        + (a.tank_mean_temp != null ? ` · ballon à ${Number(a.tank_mean_temp).toFixed(0)} °C en moyenne` : '')]);
+      rows.push(['Douches', `${a.showers_today || 0} aujourd'hui`
+        + (a.shower_kwh != null ? ` · ${Number(a.shower_kwh).toFixed(1)} kWh chacune` : '')
+        + (a.last_shower_at ? ` · dernière ${when(a.last_shower_at)}` : '')]);
+    }
+    if (a.people_home != null) rows.push(['À la maison', `${a.people_home} personne(s)`
+      + (a.showers_per_person != null ? ` · ${Number(a.showers_per_person).toFixed(1)} douche(s)/j chacune` : '')]);
     if (a.efficiency != null) rows.push(['Rendement', `${Math.round(a.efficiency * 100)} % (${a.efficiency_source || '?'})`]);
     if (a.heat_kwh_today != null) rows.push(['Chauffe du jour', `${Number(a.heat_kwh_today).toFixed(1)} kWh`
       + (a.solar_share_today != null ? ` · ${a.solar_share_today} % solaire` : '')]);
@@ -887,6 +920,10 @@ class CumulusSolaireCard extends HTMLElement {
         case 'plan_legionella': return 'legionella-critical';
         case 'plan_floor': return 'floor';
         case 'plan_floor_ahead': return 'floor-ahead';
+        case 'plan_reserve': return 'reserve';
+        case 'plan_return': return 'return';
+        case 'vacation': return 'vacation';
+        case 'house_empty': return 'house-empty';
         case 'plan_comfort': return 'heating';
         case 'plan_storage': return 'storage';
         case 'sensor': return a.desired === 'on' ? 'storage' : 'sensor-error';
@@ -1405,9 +1442,11 @@ class CumulusSolaireCard extends HTMLElement {
       const row = info.input.closest('.setting-row');
       if (!so) {
         row.classList.add('missing');
+        if (info.ctrl.optional) row.style.display = 'none';
         continue;
       }
       row.classList.remove('missing');
+      row.style.display = '';
       info.input.checked = (so.state === 'on');
     }
   }
@@ -1523,7 +1562,7 @@ class CumulusSolaireCard extends HTMLElement {
       return;
     }
     this._armRelock();
-    if (checked) { this._setToggle(ctrl.entity, true); return; }
+    if (checked || ctrl !== this._config.controls.enabled) { this._setToggle(ctrl.entity, checked); return; }
     // Couper l'automatisation : confirmation, l'interrupteur reste allumé d'ici là
     const info = Object.values(this._toggles || {}).find((t) => t.ctrl === ctrl);
     if (info) info.input.checked = true;
@@ -2183,6 +2222,7 @@ class CumulusSolaireCard extends HTMLElement {
 
 const CONTROL_LABELS = {
   enabled:         'Automatisation (interrupteur)',
+  vacation:        'Mode vacances (interrupteur)',
   target:          'Température cible',
   min:             'Température minimum',
   efficiency:      'Rendement',

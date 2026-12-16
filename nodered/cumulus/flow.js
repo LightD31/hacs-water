@@ -16,6 +16,12 @@ const ENV = [
     ['HOUSE_SENSOR', 'sensor.pince_amperemetrique_power_ab', 'str'],
     ['CLIM_SENSOR', 'sensor.clim_automation', 'str'],
     ['SUN_ENTITY', 'sun.sun', 'str'],
+    ['SHOWER_HUMIDITY_SENSOR', 'sensor.timmerflotte_2_humidite', 'str'],
+    ['SHOWER_RISE', '4', 'num'],
+    ['OCCUPANCY_ENTITY', 'zone.home', 'str'],
+    ['EMPTY_HOUSE_HOURS', '24', 'num'],
+    ['VACATION_SWITCH', 'input_boolean.mode_vacances', 'str'],
+    ['VACATION_RETURN', 'input_datetime.retour_vacances', 'str'],
 ];
 
 const INFO = `# Cumulus solaire — planification au surplus
@@ -26,7 +32,11 @@ anti-légionelle) est réparti sur les meilleurs créneaux Solcast avant son
 échéance ; le surplus du dernier créneau retenu devient le seuil de chauffe.
 
 Appris en continu : consommation de fond heure par heure, biais Solcast,
-refroidissement du ballon, rendement de chauffe.
+refroidissement du ballon, rendement de chauffe, eau tirée par douche.
+
+Les douches sont vues par l'humidité de la salle de bain : la sonde du ballon
+ne les voit pas. Le plan compte l'énergie réellement stockée et garde de quoi
+couvrir les douches attendues, selon le nombre de personnes à la maison.
 
 Sources : nodered/cumulus/ du dépôt hacs-water, flows.json généré.`;
 
@@ -47,7 +57,8 @@ function spec(h) {
     const rate = h.rate(RATE, 'Anti-rafale (1 msg / 10 s)', 420, 340, null, [P(11)]);
 
     const pipe = [
-        h.fn(P(11), 'Lire capteurs', '01-lire-capteurs.js', 620, 340, G.pipe, [[P(12)]]),
+        h.fn(P(11), 'Lire capteurs', '01-lire-capteurs.js', 620, 340, G.pipe, [[P(16)]]),
+        h.fn(P(16), 'Douches & occupation', '01b-douches-occupation.js', 720, 420, G.pipe, [[P(12)]]),
         h.fn(P(12), 'Apprentissage', '02-apprentissage.js', 820, 340, G.pipe, [[P(13)]]),
         h.fn(P(13), 'Planifier', '03-planifier.js', 1000, 340, G.pipe, [[P(14)]]),
         h.fn(P(14), 'Décider', '04-decider.js', 1170, 340, G.pipe, [[P(15)]]),

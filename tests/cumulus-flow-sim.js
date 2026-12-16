@@ -18,7 +18,7 @@ for (const e of tab.env) ENV[e.name] = e.value;
 const byName = {};
 for (const n of flows.filter(n => n.type === 'function')) byName[n.name] = n;
 
-const PIPELINE = ['Lire capteurs', 'Apprentissage', 'Planifier', 'Décider', 'Action & historique'];
+const PIPELINE = ['Lire capteurs', 'Douches & occupation', 'Apprentissage', 'Planifier', 'Décider', 'Action & historique'];
 const EXTRA = ['Build sensor payload', 'Alertes ?', 'Gestion erreur'];
 for (const n of PIPELINE.concat(EXTRA)) if (!byName[n]) throw new Error('nœud function absent : ' + n);
 const compile = (name) => {
@@ -73,6 +73,7 @@ function makeWorld(o = {}) {
         solcastAgeH: 0.5, climRecoverable: 0, climDraw: 0, thermostatAt: 75,
         loadW: 1200, startDay: 0,
     }, o);
+    if (o.layers === true) w.layers = new Array(LAYERS).fill(w.temp);
     const store = new Map(Object.entries(o.context || {}));
     const ctx = {
         w, warnings: [], commands: [], notifications: [],
@@ -84,6 +85,36 @@ function makeWorld(o = {}) {
     };
     ctx.global = { get: () => ({ homeAssistant: { states: ctx.states } }) };
     return ctx;
+}
+
+// --- Ballon stratifié (option `layers`) ---------------------------------------
+// 20 couches de 10 L. La résistance chauffe le fond, la convection mélange vers
+// le haut ; une douche prend l'eau chaude en haut et l'eau froide entre en bas.
+// La sonde, aux deux tiers de la hauteur, ne voit rien tant que le front froid n'y est pas.
+const LAYERS = 20, PROBE = 13, LAYER_KWH = KWH_PER_DEG / LAYERS;
+function mixUp(T) {
+    for (let i = 0; i < T.length - 1; i++) {
+        if (T[i] <= T[i + 1]) continue;
+        // Une couche plus chaude que celle du dessus : mélange jusqu'à l'équilibre
+        let j = i + 1, sum = T[i], n = 1;
+        while (j < T.length && sum / n > T[j]) { sum += T[j]; n++; j++; }
+        let k = i;
+        for (; k < j; k++) T[k] = sum / n;
+        i = -1;
+    }
+}
+function drawShower(ctx, litres40) {
+    const w = ctx.w, T = w.layers;
+    let need = litres40;
+    while (need > 1e-9) {
+        const top = T[LAYERS - 1];
+        ctx.stats.coldest = Math.min(ctx.stats.coldest == null ? 99 : ctx.stats.coldest, top);
+        const perL = Math.max(0.05, (top - w.upstream) / Math.max(1, 40 - w.upstream));
+        const v = Math.min(1, need / perL, 10);       // par litre de ballon
+        for (let i = LAYERS - 1; i > 0; i--) T[i] += (T[i - 1] - T[i]) * v / 10;
+        T[0] += (w.upstream - T[0]) * v / 10;
+        need -= v * perL;
+    }
 }
 
 // Sonde du ballon. Option `report` : publication Zigbee réaliste, au
@@ -152,6 +183,10 @@ function buildStates(ctx) {
             recoverable_w: w.climRecoverable, clim_power_total_w: w.climDraw } },
     };
     if (!w.noSunEntity) st[ENV.SUN_ENTITY] = sunState();
+    if (w.humidity != null) st[ENV.SHOWER_HUMIDITY_SENSOR] = { state: w.humidity === 'off' ? 'unavailable' : w.humidity.toFixed(2) };
+    if (w.people != null) st[ENV.OCCUPANCY_ENTITY] = { state: String(w.people) };
+    if (w.vacation != null) st[ENV.VACATION_SWITCH] = { state: w.vacation };
+    if (w.vacationReturn != null) st[ENV.VACATION_RETURN] = { state: 'x', attributes: { timestamp: w.vacationReturn / 1000 } };
     // Le sensor publié par le flow, tel que HA le conserve
     if (ctx.haSensor) st['sensor.cumulus_automation'] = ctx.haSensor;
     Object.assign(st, ctx.haExtra || {});
@@ -162,12 +197,28 @@ function buildStates(ctx) {
 function physics(ctx) {
     const w = ctx.w, p = ctx.phys;
     const minH = 1 / 60;
-    if (p.cumulus > 0) {
+    // Douches : [{ t, litres }], 8 min, humidité +12 points puis retour lent
+    for (const s of w.showers || []) {
+        if (NOW < s.t || NOW >= s.t + 8 * 60000) continue;
+        if (w.layers) drawShower(ctx, s.litres / 8);
+        if (typeof w.humidity === 'number') w.humidity += 1.5 + (w.humidity - 55) * 0.05;
+    }
+    if (typeof w.humidity === 'number') w.humidity += (55 - w.humidity) * 0.05;
+    if (w.layers) {
+        if (p.cumulus > 0) {
+            w.layers[0] += p.cumulus / 1000 * minH * w.effTrue / LAYER_KWH;
+            mixUp(w.layers);
+            ctx.stats.heatKwh += p.cumulus / 1000 * minH;
+            ctx.stats.onMinutes++;
+        }
+        for (let i = 0; i < LAYERS; i++) w.layers[i] -= w.decay * minH;
+        w.temp = w.layers[PROBE];
+    } else if (p.cumulus > 0) {
         w.temp += p.cumulus / 1000 * minH * w.effTrue / KWH_PER_DEG;
         ctx.stats.heatKwh += p.cumulus / 1000 * minH;
         ctx.stats.onMinutes++;
     }
-    w.temp -= w.decay * minH;
+    if (!w.layers) w.temp -= w.decay * minH;
     // Puisages : [{ from, to, rate °C/h }]
     for (const d of w.draws || []) if (NOW >= d.from && NOW < d.to) w.temp -= d.rate * minH;
     // Import imputable au cumulus : avec lui moins sans lui
@@ -180,7 +231,7 @@ let last;
 function tick(ctx) {
     buildStates(ctx);
     let msg = { payload: NOW };
-    for (const step of PIPELINE.slice(0, 4)) {
+    for (const step of PIPELINE.slice(0, 5)) {
         msg = F[step](msg, ctx);
         if (!msg) return null;
     }
@@ -624,6 +675,234 @@ scenario('28. Contexte du flow perdu (onglet supprimé) : valeurs apprises repri
     const ctx3 = makeWorld({ temp: 50 });
     run(ctx3, 1);
     check('sans sensor : légionelle repart de maintenant', last.daysSinceHighTemp === 0, last.daysSinceHighTemp);
+});
+
+// ===========================================================================
+// Douches, occupation, vacances
+// ===========================================================================
+const daily = (days, times, litres = 40) => {
+    const out = [];
+    for (let d = 0; d < days; d++) for (const h of times) out.push({ t: at(d, h), litres });
+    return out;
+};
+const winter = (o) => makeWorld(Object.assign({ temp: 55, layers: true, upstream: 12, decay: 0.16, eff: 0.69,
+    effTrue: 0.85, base: 250, report: { step: 0.2, maxMin: 60 }, people: 1,
+    context: { decayRate: 0.16 } }, o));
+const nightMin = () => {
+    const h = new RealDate(NOW).getHours() + new RealDate(NOW).getMinutes() / 60;
+    return h >= 18.5 || h < 8.5;
+};
+
+scenario('29. Détection des douches : humidité qui bondit, pas la météo ni un lavabo', () => {
+    NOW = at(0, '05:00');
+    const ctx = winter({ humidity: 55, showers: daily(1, ['07:00', '08:30', '20:00']) });
+    runUntil(ctx, at(0, '23:00'));
+    check('trois douches comptées', last.showersToday === 3, last.showersToday);
+    NOW = at(0, '05:00');
+    const ctx2 = winter({ humidity: 55 });
+    runUntil(ctx2, at(0, '23:00'), () => {
+        const m = (NOW - at(0, '05:00')) / 60000;
+        ctx2.w.humidity = 50 + m * 0.015 + (m % 180 < 15 ? 2.5 : 0);   // +16 points en 18 h, petits bonds
+    });
+    check('dérive lente et petits bonds ignorés', last.showersToday === 0, last.showersToday);
+    // Capteur absent 15 min puis revenu au même niveau
+    NOW = at(0, '05:00');
+    const ctx3 = winter({ humidity: 55 });
+    run(ctx3, 30); ctx3.w.humidity = 'off'; run(ctx3, 15); ctx3.w.humidity = 55.5; run(ctx3, 30);
+    check('coupure du capteur : pas de douche fantôme', last.showersToday === 0 && last.showerAware === true);
+});
+
+scenario('30. La sonde ne voit pas les douches, le bilan si', () => {
+    NOW = at(0, '05:00');
+    const ctx = winter({ humidity: 55, showers: daily(1, ['06:30', '07:30']) });
+    runUntil(ctx, at(0, '08:15'));
+    const real = ctx.w.layers.reduce((a, b) => a + b, 0) / LAYERS;
+    check('sonde loin au-dessus de la moyenne réelle', ctx.w.temp > real + 6, ctx.w.temp.toFixed(1) + ' / moyenne ' + real.toFixed(1));
+    check('température moyenne suivie à 2 °C près', Math.abs(last.tankMean - real) < 2,
+        last.tankMean + ' / ' + real.toFixed(1));
+    const comfort = last.plans.find(p => p.id === 'comfort');
+    check('besoin de confort : celui des deux douches (> 2,5 kWh)', comfort && comfort.needKwh > 2.5,
+        comfort && comfort.needKwh);
+    // Même matin sans capteur d'humidité : comportement antérieur
+    NOW = at(0, '05:00');
+    const blind = winter({ showers: daily(1, ['06:30', '07:30']) });
+    runUntil(blind, at(0, '08:15'));
+    check('sans capteur : moyenne = sonde, rendement par session', last.tankMean === last.temp
+        && last.effBasis === 'session' && last.showersLeft === null);
+});
+
+scenario('31. Une semaine à trois douches par jour : jamais froides, moins de réseau la nuit', () => {
+    const times = ['07:00', '08:30', '20:00'];
+    const res = {};
+    for (const mode of ['blind', 'aware']) {
+        NOW = at(0, '00:00');
+        const ctx = winter({ humidity: mode === 'aware' ? 55 : null, people: 2,
+            peakToday: 1300, peakTomorrow: 1300, showers: daily(7, times) });
+        let night = 0;
+        runUntil(ctx, at(7, '00:00'), () => { if (ctx.w.switch === 'on' && nightMin()) night++; });
+        res[mode] = { cold: ctx.stats.coldest, night, share: solarShare(ctx), grid: ctx.stats.gridKwh,
+            heat: ctx.stats.heatKwh, a: last.sensor.attributes };
+        if (process.env.VERBOSE) console.log('   ', mode, 'eau la plus froide', ctx.stats.coldest.toFixed(1),
+            '°C, nuit', night, 'min, réseau', ctx.stats.gridKwh.toFixed(1), '/', ctx.stats.heatKwh.toFixed(1), 'kWh');
+    }
+    check('eau des douches ≥ 42 °C', res.aware.cold >= 42, res.aware.cold.toFixed(1));
+    check('pas plus froide que sans capteur', res.aware.cold >= res.blind.cold - 0.5,
+        res.aware.cold.toFixed(1) + ' / ' + res.blind.cold.toFixed(1));
+    check('pas plus de chauffe de nuit que sans capteur', res.aware.night <= res.blind.night,
+        res.aware.night + ' / ' + res.blind.night + ' min');
+    const a = res.aware.a;
+    check('rendement vrai appris (≈ 0,85)', a.efficiency_basis === 'mixed' && a.efficiency_source === 'appris'
+        && Math.abs(a.efficiency - 0.85) < 0.08, a.efficiency);
+    check('eau par douche apprise (≈ 40 L)', Math.abs(a.shower_litres - 40) < 10, a.shower_litres);
+});
+
+scenario('32. Occupation : arrivée immédiate, départ après 2 h', () => {
+    NOW = at(0, '00:00');
+    const ctx = winter({ humidity: 55, people: 2 });
+    run(ctx, 30);
+    const seen = new Set();
+    run(ctx, 240, () => { const m = Math.floor((NOW - at(0, '00:30')) / 60000);
+        ctx.w.people = m % 12 < 6 ? 1 : 2; seen.add(last.people); });
+    check('téléphone qui clignote : toujours deux', seen.size === 1 && seen.has(2), [...seen].join(','));
+    ctx.w.people = 1; run(ctx, 110);
+    check('départ pas encore compté à 1 h 50', last.people === 2, last.people);
+    run(ctx, 20);
+    check('compté après 2 h', last.people === 1, last.people);
+    ctx.w.people = 3; run(ctx, 2);
+    check('arrivée comptée aussitôt', last.people === 3, last.people);
+    const three = last.showersPerDay;
+    ctx.w.people = 'unavailable'; run(ctx, 2);
+    check('occupation illisible : rythme de la maison', last.people === null && last.showersPerDay > 0
+        && last.showersPerDay < three, last.showersPerDay);
+});
+
+scenario('33. Plus de monde, plus de réserve avant la nuit', () => {
+    const left = {};
+    for (const people of [1, 4]) {
+        NOW = at(0, '10:00');
+        const ctx = winter({ temp: 52, humidity: 55, people, peakToday: 1600, peakTomorrow: 1600,
+            showers: [{ t: at(0, '10:30'), litres: 40 }] });
+        runUntil(ctx, at(0, '11:00'));
+        left[people] = last.plans.find(p => p.id === 'floor_ahead' && p.forShowers);
+        left[people + 'x'] = last.showersExpected;
+    }
+    check('douches attendues selon les personnes', left['4x'] > left['1x'] * 2.5, left['1x'] + ' / ' + left['4x']);
+    check('quatre personnes : réserve anticipée au soleil', !!left[4]);
+    check('une personne : pas besoin', !left[1]);
+});
+
+scenario('34. Maison vide 24 h : plus de réseau, une douche ou une arrivée relance', () => {
+    NOW = at(0, '00:00');
+    const ctx = winter({ temp: 48, humidity: 55, people: 0, peakToday: 300, peakTomorrow: 300, decay: 0.25 });
+    runUntil(ctx, at(0, '23:30'));
+    check('avant 24 h : minimum encore tenu', ctx.stats.minTemp >= 45.5 && !last.houseEmpty, ctx.stats.minTemp.toFixed(1));
+    run(ctx, 60);
+    const before = ctx.stats.gridKwh;
+    runUntil(ctx, at(3, '00:00'));
+    check('ensuite : aucune chauffe au réseau', ctx.stats.gridKwh - before < 0.01, (ctx.stats.gridKwh - before).toFixed(2));
+    check('eau laissée refroidir', ctx.w.temp < 45, ctx.w.temp.toFixed(1));
+    check('règle publiée', last.rule === 'house_empty', last.rule);
+    const copy = new Map(ctx.store);
+    ctx.w.people = 1; run(ctx, 5);
+    check('arrivée : minimum relancé', ctx.w.switch === 'on' && last.rule === 'plan_floor', last.rule);
+    // Même instant, téléphone muet mais douche vue
+    const ctx2 = winter({ temp: 42, humidity: 55, people: 0, peakToday: 300, peakTomorrow: 300 });
+    for (const [k, v] of copy) ctx2.store.set(k, v);
+    ctx2.w.showers = [{ t: NOW, litres: 40 }];
+    run(ctx2, 12);
+    check('douche sans personne suivie : mode annulé', last.houseEmpty === false && ctx2.w.switch === 'on', last.rule);
+    // Sans capteur d'humidité, jamais de maison vide automatique
+    NOW = at(0, '00:00');
+    const ctx3 = winter({ temp: 48, people: 0, peakToday: 300, peakTomorrow: 300 });
+    runUntil(ctx3, at(2, '00:00'));
+    check('sans capteur d\'humidité : minimum gardé', ctx3.stats.minTemp >= 45.5, ctx3.stats.minTemp.toFixed(1));
+});
+
+scenario('35. Vacances avec date de retour : rien entre-temps, eau à 60 °C pour le retour', () => {
+    NOW = at(0, '07:00');
+    const back = at(9, '18:00');
+    const ctx = winter({ temp: 52, humidity: 55, people: 1, peakToday: 500, peakTomorrow: 500,
+        vacation: 'on', vacationReturn: back, showers: [{ t: at(0, '08:00'), litres: 40 }] });
+    runUntil(ctx, at(0, '10:00'));
+    check('douche avant le départ : mode gardé', last.vacationActive === true, last.state);
+    ctx.w.people = 0;
+    runUntil(ctx, at(7, '00:00'));
+    check('aucune chauffe pendant l\'absence', ctx.stats.onMinutes === 0, ctx.stats.onMinutes + ' min');
+    check('état Vacances', last.state === 'Vacances' && last.rule === 'vacation', last.state);
+    check('date de retour publiée', last.sensor.attributes.vacation_return === new RealDate(back).toISOString());
+    runUntil(ctx, back);
+    check('ballon entier à 60 °C avant le retour', ctx.stats.maxTemp >= 60 && ctx.w.layers[0] > 55,
+        ctx.stats.maxTemp.toFixed(1) + ' / fond ' + ctx.w.layers[0].toFixed(1));
+    check('cycle anti-légionelle fait', last.daysSinceHighTemp < 2, last.daysSinceHighTemp);
+    run(ctx, 5);
+    check('date passée : mode terminé', last.vacationActive === false && last.vacationOn === true);
+    run(ctx, 180);
+    check('rappel d\'éteindre le mode', ctx.notifications.filter(n => n === 'cumulus_vacances').length === 1);
+    ctx.w.vacationReturn = NOW + 5 * 86400000; run(ctx, 2);
+    check('date repoussée : mode relancé', last.vacationActive === true);
+});
+
+scenario('36. Vacances sans date : reprise à l\'arrivée, conservée au redémarrage de HA', () => {
+    NOW = at(0, '09:00');
+    const ctx = winter({ temp: 49, humidity: 55, people: 1, peakToday: 300, peakTomorrow: 300, decay: 0.25,
+        vacation: 'on', vacationReturn: at(-30, '12:00') });   // date des vacances précédentes
+    run(ctx, 60);
+    check('vieille date de retour ignorée', last.vacationActive === true && last.vacationReturnAt === null);
+    ctx.w.people = 0;
+    runUntil(ctx, at(3, '17:00'));
+    check('aucune chauffe', ctx.stats.onMinutes === 0);
+    ctx.w.people = 1; run(ctx, 3);
+    check('arrivée : chauffe relancée', last.vacationActive === false && ctx.w.switch === 'on', last.state);
+    ctx.w.vacation = null; run(ctx, 5);             // HA redémarre, helper pas encore chargé
+    ctx.w.vacation = 'unavailable'; run(ctx, 5);
+    ctx.w.vacation = 'on'; run(ctx, 5);
+    check('redémarrage : retour pas oublié', last.vacationActive === false, last.state);
+    ctx.w.vacation = 'off'; run(ctx, 2);
+    check('éteint', last.vacationOn === false);
+    // Téléphone resté à la maison : seule une douche signe le retour
+    NOW = at(0, '09:00');
+    const ctx2 = winter({ temp: 49, humidity: 55, people: 1, peakToday: 300, peakTomorrow: 300,
+        vacation: 'on', showers: [{ t: at(4, '19:00'), litres: 40 }] });
+    runUntil(ctx2, at(4, '18:50'));
+    check('téléphone oublié : mode gardé', last.vacationActive === true);
+    runUntil(ctx2, at(4, '19:15'));
+    check('douche au retour : mode terminé', last.vacationActive === false);
+});
+
+scenario('37. Anti-légionelle échue pendant les vacances : pas de cycle au réseau', () => {
+    NOW = at(0, '09:00');
+    const ctx = winter({ temp: 50, humidity: 55, people: 0, peakToday: 300, peakTomorrow: 300, vacation: 'on',
+        context: { decayRate: 0.16, lastHighTempAt: at(0, '09:00') - 9 * 86400000 } });
+    runUntil(ctx, at(4, '09:00'));
+    check('aucune chauffe', ctx.stats.onMinutes === 0, ctx.stats.onMinutes + ' min');
+    ctx.w.people = 1; run(ctx, 3);
+    check('au retour : cycle échu, immédiat', last.rule === 'legionella_overdue' && ctx.w.switch === 'on', last.rule);
+});
+
+scenario('38. Cinq douches dans la soirée : recharge d\'un seul tenant, eau chaude au matin', () => {
+    NOW = at(0, '18:40');
+    const ctx = winter({ temp: 54, humidity: 55, people: 4, peakToday: 300, peakTomorrow: 300,
+        showers: ['19:00', '19:45', '20:30', '21:15', '22:00'].map(h => ({ t: at(0, h), litres: 40 })) });
+    const rules = new Set();
+    runUntil(ctx, at(1, '07:00'), (m) => { if (m && m.desired === 'on') rules.add(m.rule); });
+    const ons = ctx.commands.filter(c => c.action === 'turn_on');
+    check('chauffe engagée dans la nuit', rules.has('plan_floor'), [...rules].join(','));
+    check('au plus trois démarrages', ons.length <= 3, ons.map(c => hh(c.t)).join(', '));
+    check('une douche disponible au matin', last.showersLeft >= 1, last.showersLeft);
+    // Dix jours presque sans soleil, quatre douches chaque soir : chauffé avant,
+    // pas après (l'eau descendait à 24 °C en cours de douche)
+    NOW = at(0, '00:00');
+    const ctx2 = winter({ temp: 55, humidity: 55, people: 4, peakToday: 300, peakTomorrow: 300,
+        showers: daily(10, ['19:00', '19:45', '20:30', '21:15']) });
+    const seen = new Set();
+    runUntil(ctx2, at(10, '00:00'), (m) => { if (m && m.desired === 'on') seen.add(m.rule); });
+    check('règle réserve utilisée', seen.has('plan_reserve'), [...seen].join(','));
+    check('sans soleil : douches ≥ 40 °C', ctx2.stats.coldest >= 40, ctx2.stats.coldest.toFixed(1));
+    const a = last.sensor.attributes;
+    const nulls = Object.keys(a).filter(k => a[k] === null || a[k] === undefined || Number.isNaN(a[k]));
+    check('aucun attribut nul', nulls.length === 0, nulls.join(', '));
+    const size = JSON.stringify(last.sensor).length;
+    check('payload < 16 ko', size < 16000, size + ' o');
 });
 
 console.log('\n' + pass + ' assertion(s) OK, ' + fail + ' en échec');
