@@ -2,7 +2,7 @@
 
 Modifications notables de ce dépôt, listées ci-dessous.
 
-## [Unreleased]
+## [v2.2.0] - 2026-12-16
 
 Corrections tirées de l'historique HA du 22 au 29 novembre 2026, puis prise en
 compte des douches, de l'occupation et des vacances.
